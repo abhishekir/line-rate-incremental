@@ -1,0 +1,140 @@
+import { buy, rebalance, scheduleElephant, splitElephant } from './actions';
+import { K } from './constants';
+import { derive } from './derive';
+import { UPGRADE_BY_ID } from './defs/upgrades';
+import { emit, type EventSink } from './events';
+import { N } from './num';
+import { checkCapabilities, updateReveals } from './progress';
+import { nextRandom } from './rng';
+import type { GameState } from './state';
+import { cloneState, level } from './state';
+
+export { checkCapabilities } from './progress';
+
+const LOSS_HISTORY_MAX = 240;
+
+/**
+ * Advance the simulation by dt seconds, mutating `s`. Large dt is split into
+ * substeps of at most K.maxStep so live play and offline catch-up integrate
+ * the same way.
+ */
+export function step(s: GameState, dt: number, events?: EventSink): void {
+  let left = Math.max(0, dt);
+  while (left > 1e-9) {
+    const h = Math.min(K.maxStep, left);
+    substep(s, h, events);
+    left -= h;
+  }
+}
+
+/** Pure wrapper: returns a new state advanced by dt. */
+export function tick(s: GameState, dt: number, events?: EventSink): GameState {
+  const next = cloneState(s);
+  step(next, dt, events);
+  return next;
+}
+
+function substep(s: GameState, dt: number, events?: EventSink): void {
+  s.time += dt;
+  s.totalTime += dt;
+  const f = s.fabric;
+
+  // --- ECMP skew drift & rebalancing ---
+  if (f.stage >= 1) {
+    f.skew = Math.min(1, f.skew + K.skewDriftPerSec * dt);
+    f.rebalanceCooldown = Math.max(0, f.rebalanceCooldown - dt);
+    if (level(s, 'autoRebalance') > 0 && s.toggles.autoRebalance) {
+      f.autoRebalanceTimer += dt;
+      if (f.autoRebalanceTimer >= K.autoRebalanceInterval) {
+        f.autoRebalanceTimer -= K.autoRebalanceInterval;
+        rebalance(s, events, true);
+      }
+    }
+  }
+
+  // --- Elephant flows ---
+  updateElephant(s, dt, events);
+
+  // --- Production ---
+  const d = derive(s);
+  if (N.gt(d.trainingRate, N.zero)) {
+    const gained = N.mul(d.trainingRate, dt);
+    s.tokens = N.add(s.tokens, gained);
+    s.lifetimeTokens = N.add(s.lifetimeTokens, gained);
+  }
+  s.money = N.add(s.money, N.mul(d.income, dt));
+
+  checkCapabilities(s, events);
+
+  // --- Ops agent ---
+  if (level(s, 'opsAgent') > 0 && s.toggles.opsAgent) {
+    s.opsTimer += dt;
+    if (s.opsTimer >= 1) {
+      s.opsTimer -= 1;
+      runOpsAgent(s, events);
+    }
+  }
+
+  updateReveals(s, events);
+  recordLoss(s, d.loss);
+}
+
+function updateElephant(s: GameState, dt: number, events?: EventSink): void {
+  if (s.fabric.stage < 1) return;
+  if (s.nextElephantAt < 0) scheduleElephant(s, true);
+  const e = s.elephant;
+  if (e) {
+    e.remaining -= dt;
+    if (level(s, 'autoRebalance') > 0 && s.toggles.autoRebalance) {
+      s.elephantSplitTimer += dt;
+      if (s.elephantSplitTimer >= K.elephant.autoSplitInterval) {
+        s.elephantSplitTimer -= K.elephant.autoSplitInterval;
+        splitElephant(s, events);
+      }
+    }
+    if (s.elephant && s.elephant.remaining <= 0) {
+      s.elephant = null;
+      s.stats.elephantsExpired++;
+      emit(events, { type: 'elephantExpired' });
+      scheduleElephant(s, false);
+    }
+  } else if (s.time >= s.nextElephantAt) {
+    const mitigation = K.elephantMitigation[level(s, 'hashing')];
+    s.elephant = {
+      strength: K.elephant.strength * (1 - mitigation),
+      remaining: K.elephant.duration,
+      link: Math.floor(nextRandom(s) * 1e6),
+    };
+    s.elephantSplitTimer = 0;
+    emit(events, { type: 'elephantSpawn' });
+  }
+}
+
+/** Keep ports ahead of GPUs and uplinks ahead of demand, spending at most half the bank per buy. */
+export function runOpsAgent(s: GameState, events?: EventSink): void {
+  const portId = ['portLicense', 'lineCard', 'leaf'][s.fabric.stage];
+  const upId = ['', 'fabricModule', 'spine'][s.fabric.stage];
+  const cheap = (id: string) => N.gte(N.mul(s.money, 0.5), UPGRADE_BY_ID[id].cost(s));
+  if (s.fabric.ports - level(s, 'gpu') <= 2 && cheap(portId)) buy(s, portId, 1, events);
+  if (upId) {
+    const d = derive(s);
+    if (d.bottleneck === 'fabric' && d.u > d.uOpt * 0.95 && cheap(upId)) buy(s, upId, 1, events);
+  }
+}
+
+function recordLoss(s: GameState, loss: number): void {
+  const t = N.toNumber(s.tokens);
+  if (t <= 0) return;
+  const x = Math.log10(t);
+  const h = s.lossHistory;
+  const last = h[h.length - 1];
+  // Sample every 0.02 decades of tokens; keeps the chart bounded and resolution-even on log axes.
+  if (!last || x - last[0] >= 0.02) {
+    h.push([x, loss]);
+    if (h.length > LOSS_HISTORY_MAX) {
+      // Thin older half to keep the whole curve.
+      const thinned = h.filter((_, i) => i % 2 === 0 || i >= h.length / 2);
+      s.lossHistory = thinned;
+    }
+  }
+}
