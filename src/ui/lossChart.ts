@@ -76,7 +76,7 @@ export function drawLossChart(canvas: HTMLCanvasElement, s: GameState): void {
     ctx.moveTo(padL, y);
     ctx.lineTo(w - padR, y);
     ctx.stroke();
-    if (next || done) {
+    if (next || i === s.caps - 1) {
       ctx.fillStyle = done ? '#39d98a' : '#3ad1ff';
       ctx.textAlign = 'right';
       ctx.fillText(c.name, w - padR - 2, y - 7);

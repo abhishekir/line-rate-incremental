@@ -12,6 +12,7 @@ export function checkCapabilities(s: GameState, events?: EventSink): void {
   const L = lossAt(s.tokens);
   while (s.caps < CAPABILITIES.length && L <= CAPABILITIES[s.caps].threshold) {
     s.caps++;
+    s.revealed[`cap:${CAPABILITIES[s.caps - 1].id}`] = true;
     emit(events, { type: 'capability', index: s.caps - 1 });
     if (s.caps === 1 && s.servingShare === 0) s.servingShare = K.defaultServingShare;
   }

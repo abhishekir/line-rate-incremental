@@ -6,7 +6,7 @@
  * Stage 2: leaf-spine — the same picture exploded into separate boxes.
  */
 import { hash01 } from '../core/rng';
-import { K, level, type Derived, type GameState } from '../core';
+import { K, level, N, type Derived, type GameState } from '../core';
 import { setupCanvas } from './dom';
 
 interface Box {
@@ -111,7 +111,7 @@ export class FabricView {
     ctx.clearRect(0, 0, w, h);
     this.drawBoxes(ctx, layout);
     this.drawLinks(ctx, layout, d, dt);
-    this.drawParticles(ctx, layout, d, dt, s);
+    this.drawParticles(ctx, layout, d, dt);
     this.drawGpus(ctx, layout, d);
     this.drawElephant(ctx, layout, s, dt);
     this.drawOverlay(ctx, s, d, layout, w, h);
@@ -254,9 +254,9 @@ export class FabricView {
     }
   }
 
-  private drawParticles(ctx: CanvasRenderingContext2D, l: Layout, d: Derived, dt: number, s: GameState): void {
+  private drawParticles(ctx: CanvasRenderingContext2D, l: Layout, d: Derived, dt: number): void {
     const maxParticles = 600;
-    const perLinkRate = Math.min(6, 2.2 + Math.log10(1 + Number(d.throughput)) * 0.25);
+    const perLinkRate = Math.min(6, 2.2 + Math.log10(1 + N.toNumber(d.throughput)) * 0.25);
     l.links.forEach((link, i) => {
       if (link.serving) return;
       const u = Math.min(1.3, link.shown);
@@ -285,7 +285,6 @@ export class FabricView {
       ctx.fill();
     }
     this.particles = alive;
-    void s;
   }
 
   private drawGpus(ctx: CanvasRenderingContext2D, l: Layout, d: Derived): void {
@@ -303,7 +302,7 @@ export class FabricView {
         // Fill level = utilization: idle (network-starved) GPUs look hollow.
         const fh = g.h * util;
         ctx.fillStyle = util > 0.95 ? 'rgba(57,217,138,0.9)' : util > 0.6 ? 'rgba(255,200,87,0.9)' : 'rgba(255,93,93,0.9)';
-        if (this.clickPulse <= 0.02 && d.trainingRate === 0) ctx.fillStyle = 'rgba(57,217,138,0.25)';
+        if (this.clickPulse <= 0.02 && N.toNumber(d.trainingRate) === 0) ctx.fillStyle = 'rgba(57,217,138,0.25)';
         ctx.fillRect(g.x, g.y + g.h - fh, g.w, fh);
       }
       if (big) {
@@ -504,7 +503,6 @@ function layoutLeafSpine(s: GameState, gpus: number, nServe: number, w: number, 
     const cols = 4;
     const cell = Math.max(2, Math.min(7, lf.w / cols));
     const shown = Math.min(gpusPerDrawn, gpus - gi);
-    const rows = Math.ceil(perLeaf / cols);
     for (let k = 0; k < perLeaf && k * group < shown; k++) {
       const idx = gi + k * group;
       const serving = idx >= gpus - nServe;
@@ -518,7 +516,6 @@ function layoutLeafSpine(s: GameState, gpus: number, nServe: number, w: number, 
     }
     if (shown > 0) l.links.push(mkLink(lf.x + lf.w / 2, lf.y + lf.h, lf.x + lf.w / 2, gy - 2, false));
     gi += gpusPerDrawn;
-    void rows;
   }
   l.leafGroup = group;
   l.note =

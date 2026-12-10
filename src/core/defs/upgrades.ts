@@ -203,7 +203,7 @@ export const UPGRADES: UpgradeDef[] = [
         `Modular chassis: line cards for ports, fabric modules between them. Up to ${K.ports[1].max} ports.`,
         `Explode the chassis into leaf and spine switches. Up to ${K.ports[2].max} ports.`,
       ],
-      costs: [2000, 5e5],
+      costs: [1200, 5e5],
     },
     (s) =>
       (s.fabric.stage === 0 && s.fabric.ports >= K.ports[0].max - 2) ||
@@ -302,7 +302,7 @@ export const UPGRADES: UpgradeDef[] = [
     {
       names: ['Job scheduler'],
       descs: ['Runs training steps continuously. No more clicking.'],
-      costs: [150],
+      costs: [100],
     },
     () => true,
   ),

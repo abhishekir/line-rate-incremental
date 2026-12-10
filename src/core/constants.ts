@@ -68,7 +68,7 @@ export const K = {
   grantIncome: 1,
   /** Serving price per token at loss L: p0 * (8 / L)^q * capability multipliers. */
   price: { p0: 0.002, q: 3 },
-  defaultServingShare: 0.3,
+  defaultServingShare: 0.5,
 
   // ---- Prestige ----
   prestige: { a: 1, b: 5, researchBonus: 1.5 },

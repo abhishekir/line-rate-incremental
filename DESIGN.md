@@ -103,19 +103,33 @@ its own, there's no bounty. Better hashing reduces the initial strength (0, 20%,
 | Stage | Ports (start / per buy / max) | Uplinks (start / per buy) | Bought with |
 | --- | --- | --- | --- |
 | 0 ToR switch | 2 / 1 / 8 | non-blocking | Port license $20 ×1.5ⁿ |
-| 1 Chassis ($2K) | 16 / 16 / 128 | 12 / 6 | Line card $2K ×1.7ⁿ, fabric module $1.5K ×1.5ⁿ |
+| 1 Chassis ($1.2K) | 16 / 16 / 128 | 12 / 6 | Line card $2K ×1.7ⁿ, fabric module $1.5K ×1.5ⁿ |
 | 2 Leaf-spine ($500K) | 160 / 32 / 2048 | carried over / 16 | Leaf $15K ×2.5ⁿ, spine $15K ×2.3ⁿ |
 
-Leaf and spine cost growth is matched to the GPU cost curve (32 GPUs ≈ 3.5× the
-price at 1.04/GPU), so the fabric stays a meaningful share of spending.
+Leaf and spine cost growth (×2.5, ×2.3 per buy) roughly tracks the GPU curve
+(32 more GPUs cost 1.04³² ≈ 3.5× more), so the fabric stays ~20–30% of spending
+instead of fading to nothing late in the run.
 
 ## Economy
 
 ```
 income = $1/s grant + n_s · g · M · p0 · (8 / L)^q · Π(capability income ×) · serving upgrades
-p0 = 0.002, q = 3
+p0 = 0.002, q = 3, default serving share σ = 50% when serving unlocks
 GPU cost = $10 · 1.04ⁿ        (needs a free port)
 ```
+
+| One-time upgrade | Cost |
+| --- | --- |
+| Job scheduler (automation) | $100 |
+| Mixed precision BF16 / FP8 | $120 / $2.5M |
+| Fused kernels / graph compiler | $6K / $25M |
+| 25G / 100G / 400G optics | $400 / $25M / $1B |
+| Gradient bucketing / compression | $900 / $5M |
+| Entropy injection / flowlet / adaptive routing | $6K / $200K / $200M |
+| Deep buffers / shared buffer pool | $1.5K / $800K |
+| ECN / DCQCN | $3K / $3M |
+| Continuous batching / KV paging / speculative decoding | $80K / $4M / $60M |
+| Auto-rebalancer / ops agent / admission control | $200K / $5M / $50M |
 
 Upgrades are hidden until you hold at least 50% of their cost, then stay
 visible (`state.revealed`, kept across prestige).
@@ -145,10 +159,27 @@ max optics tier by one (400G). First prestige lands at about ×5.
 
 ## Pacing (bot, `npm run sim`)
 
-See the latest numbers in the commit log / `npm run sim`. Targets: first
-automation ~2 min, prestige unlock ~30–45 min for an optimizing bot (humans
-~45–90), no stretch over 2 min without a purchase, generation 2 reaching the
-gen-1 prestige point ~4–5× faster.
+Greedy bot, 4 clicks/s, seed 1. "Naive" = `--naive` (cheapest-first, never
+touches the split, never rebalances).
+
+| Milestone | Run 1 | Run 2 (×5.0) | Naive run 1 |
+| --- | --- | --- | --- |
+| Babbling (serving) | 0:18 | 0:04 | 0:18 |
+| Job scheduler | 1:20 | kept | 1:38 |
+| Summarizes logs | 2:57 | 0:38 | 2:54 |
+| Chassis | 3:50 | 0:48 | 4:13 |
+| Translation | 5:15 | 1:12 | 5:51 |
+| Writes code | 8:31 | 1:54 | 9:46 |
+| Leaf-spine | 8:54 | 2:40 | 12:13 |
+| Tool use | 14:39 | 3:02 | 16:56 |
+| Reasoning (prestige unlocks) | 30:17 | 6:06 | 40:52 |
+| Longest gap without a purchase | 73 s | 35 s | 42 s |
+
+The bot then waits 10 min before prestiging (×5.03). A human who reads, explores
+and doesn't optimize every second should land between the naive and greedy
+columns plus thinking time: roughly 45–70 min to the first prestige.
+`tests/pacing.test.ts` guards these bands (scheduler < 2.5 min, prestige
+unlock 25–45 min, no 2-min gap, run 2 ≥ 3× faster).
 
 ## Dev aids
 
