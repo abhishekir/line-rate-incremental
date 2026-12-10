@@ -5,7 +5,6 @@ import {
   cloneState,
   derive,
   isRevealed,
-  K,
   level,
   maxBuyable,
   N,
@@ -16,7 +15,7 @@ import {
   type UpgradeDef,
 } from '../core';
 import { h, setText } from './dom';
-import { fmt, money, signedPct } from './format';
+import { money, signedPct } from './format';
 
 const GROUPS: { cat: Category; title: string }[] = [
   { cat: 'automation', title: 'Automation' },
@@ -177,7 +176,7 @@ export class Shop {
       v.bmax.title = m > 0 ? `Buy ${m} for ${money(bulkCost(s, def.id, m))}` : 'Buy as many as you can afford';
     }
     const hardBlock = blk && blk !== 'Not enough money' ? blk : '';
-    setText(v.blocked, hardBlock ? (def.id === 'gpu' ? 'No free port — buy ports first' : hardBlock) : '');
+    setText(v.blocked, hardBlock ? (def.id === 'gpu' ? noPortHint(s) : hardBlock) : '');
 
     if (doPreview && !hardBlock) {
       v.effect.replaceChildren(...effectNodes(s, def));
@@ -185,6 +184,15 @@ export class Shop {
       v.effect.replaceChildren();
     }
   }
+}
+
+function noPortHint(s: GameState): string {
+  const portId = ['portLicense', 'lineCard', 'leaf'][s.fabric.stage];
+  const portDef = UPGRADES.find((u) => u.id === portId)!;
+  if (level(s, portId) < portDef.max(s)) return `No free port — buy a ${portDef.name(s).toLowerCase()}`;
+  const topo = UPGRADES.find((u) => u.id === 'topology')!;
+  if (level(s, 'topology') < topo.max(s)) return `Switch full — next: ${topo.name(s)} (${money(topo.cost(s))})`;
+  return 'Fabric is at full size';
 }
 
 function effectNodes(s: GameState, def: UpgradeDef): Node[] {
@@ -207,7 +215,5 @@ function effectNodes(s: GameState, def: UpgradeDef): Node[] {
   else if (!out.length && (def.category === 'efficiency' || def.id === 'optics')) {
     out.push(document.createTextNode(def.id === 'hashing' ? 'helps when ECMP is the bottleneck' : 'helps when network-bound'));
   }
-  void fmt;
-  void K;
   return out;
 }

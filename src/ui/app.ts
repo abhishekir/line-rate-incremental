@@ -273,6 +273,7 @@ export class App {
         stat('thr', 'Throughput'),
         stat('util', 'GPU utilization'),
       ),
+      (E.prestigeCta = h('button.btn.primary.hidden', { onclick: () => this.confirmPrestige(), title: 'Prestige: tape out the next ASIC generation' })),
       E.saveInd,
       h('button.icon-btn', { onclick: () => this.showSettings(), title: 'Save, export, import' }, '⚙ Save'),
     );
@@ -316,6 +317,7 @@ export class App {
         h('span.t', {}, 'Training ', (E.nTrain = h('b'))),
         h('span.s', {}, 'Serving ', (E.nServe = h('b'))),
       ),
+      h('div.split-row', {}, (E.trainRate = h('span.t')), (E.serveRate = h('span.s'))),
       E.slider,
       (E.splitHint = h('div.hint')),
       h('div', { style: 'margin-top:8px' }, E.fitBtn),
@@ -404,8 +406,11 @@ export class App {
     reveal(E.servingCard, d.servingUnlocked);
     if (d.servingUnlocked) {
       if (!this.sliderDragging) (E.slider as HTMLInputElement).value = String(Math.round(s.servingShare * 100));
-      setText(E.nTrain, `${fmt(d.nTrain)} GPUs`);
-      setText(E.nServe, `${fmt(d.nServe)} GPUs · ${money(N.sub(d.income, N.of(K.grantIncome)))}/s`);
+      const nServeShown = Math.round(d.nServe);
+      setText(E.nTrain, `${fmt(d.gpus - nServeShown)} GPUs`);
+      setText(E.nServe, `${fmt(nServeShown)} GPUs`);
+      setText(E.trainRate, sched ? `${fmt(d.throughput)} tok/s` : `${fmt(N.mul(d.throughput, K.clickSeconds))} tok/step`);
+      setText(E.serveRate, `${money(N.sub(d.income, N.of(K.grantIncome)))}/s`);
       const idle = d.nTrain * (1 - d.util);
       if (d.util < 0.9 && d.nTrain > 0) {
         E.splitHint.className = 'hint ' + (d.util < 0.6 ? 'bad' : 'warn');
@@ -433,7 +438,8 @@ export class App {
       const done = i < s.caps;
       const next = i === s.caps;
       if (i > s.caps + 1) return;
-      const name = done || next || i === 0 ? c.name : '???';
+      const known = done || next || i === 0 || s.revealed[`cap:${c.id}`];
+      const name = known ? c.name : '???';
       items.push(
         h(`li${done ? '.done' : next ? '.next' : ''}` as 'li', { title: done ? c.reveals : '' }, h('span.mark'), name, h('span.thr', {}, `L ≤ ${c.threshold}`)),
       );
@@ -526,6 +532,9 @@ export class App {
 
   private updatePrestige(s: GameState): void {
     const E = this.el;
+    const ready = canPrestige(s);
+    reveal(E.prestigeCta, ready);
+    if (ready) setText(E.prestigeCta, `Tape out next ASIC · ×${prestigeGain(s).toFixed(2)}`);
     const show = s.caps >= PRESTIGE_CAP_INDEX - 1 || s.prestige.generation > 1;
     reveal(E.prestigeCard, show);
     if (!show) return;
