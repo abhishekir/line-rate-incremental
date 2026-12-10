@@ -1,0 +1,711 @@
+import {
+  buy,
+  CAPABILITIES,
+  canPrestige,
+  canRebalance,
+  derive,
+  deserialize,
+  exportString,
+  importString,
+  initialState,
+  K,
+  level,
+  lossAt,
+  N,
+  optimalUtilization,
+  prestige,
+  prestigeGain,
+  PRESTIGE_CAP_INDEX,
+  rebalance,
+  SAVE_KEY,
+  serialize,
+  setServingShare,
+  setToggle,
+  simulateOffline,
+  step,
+  tokensForLoss,
+  trainStep,
+  UPGRADE_BY_ID,
+  type Derived,
+  type GameEvent,
+  type GameState,
+  type OfflineSummary,
+} from '../core';
+import { h, reveal, setHidden, setText } from './dom';
+import { FabricView, utilColor } from './fabricCanvas';
+import { duration, fmt, money, pct } from './format';
+import { drawLossChart } from './lossChart';
+import { Shop } from './shop';
+
+const params = new URLSearchParams(location.search);
+/** Dev/testing aid: ?speed=10 runs the sim 10× faster. */
+const SPEED = Math.max(0.1, Math.min(1000, Number(params.get('speed') ?? 1) || 1));
+
+export class App {
+  s: GameState;
+  private d!: Derived;
+  private last = performance.now();
+  private lastUi = 0;
+  private lastSave = Date.now();
+  private clickPulse = 0;
+  private fabric!: FabricView;
+  private shop!: Shop;
+  private el: Record<string, HTMLElement> = {};
+  private logList!: HTMLElement;
+  private toasts!: HTMLElement;
+  private sliderDragging = false;
+
+  constructor(private root: HTMLElement) {
+    const loaded = this.load();
+    this.s = loaded.state;
+    this.build();
+    if (loaded.savedAt) {
+      const away = (Date.now() - loaded.savedAt) / 1000;
+      if (away > 5) {
+        const lossBefore = lossAt(this.s.tokens);
+        const summary = simulateOffline(this.s, away, lossBefore);
+        if (away > 60) this.showAway(summary);
+      }
+    }
+    this.d = derive(this.s);
+    this.log('info', this.s.time < 1 ? 'Cluster online. One GPU, one switch. Train something.' : 'Welcome back.');
+    setInterval(() => this.save(), K.autosaveSeconds * 1000);
+    window.addEventListener('beforeunload', () => this.save());
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.save();
+    });
+    window.addEventListener('keydown', (e) => this.onKey(e));
+    requestAnimationFrame((t) => this.frame(t));
+  }
+
+  // ------------------------------------------------------------ persistence
+
+  private load(): { state: GameState; savedAt: number } {
+    try {
+      const raw = localStorage.getItem(SAVE_KEY);
+      if (raw) return deserialize(raw);
+    } catch (err) {
+      console.error('Save failed to load; starting fresh.', err);
+      try {
+        localStorage.setItem(SAVE_KEY + '-corrupt-' + Date.now(), localStorage.getItem(SAVE_KEY) ?? '');
+      } catch {
+        /* ignore */
+      }
+    }
+    return { state: initialState((Math.random() * 2 ** 32) >>> 0), savedAt: 0 };
+  }
+
+  save(): void {
+    try {
+      localStorage.setItem(SAVE_KEY, serialize(this.s, Date.now()));
+      this.lastSave = Date.now();
+    } catch (err) {
+      console.error('Autosave failed', err);
+    }
+  }
+
+  // ------------------------------------------------------------ main loop
+
+  private frame(now: number): void {
+    let dt = (now - this.last) / 1000;
+    this.last = now;
+    if (dt < 0) dt = 0;
+    const events: GameEvent[] = [];
+    if (dt > 5) {
+      // Tab was suspended: catch up like offline progress.
+      const summary = simulateOffline(this.s, dt * SPEED, lossAt(this.s.tokens));
+      if (dt > 60) this.showAway(summary);
+    } else {
+      step(this.s, dt * SPEED, events);
+    }
+    this.handleEvents(events);
+    this.d = derive(this.s);
+    this.clickPulse = Math.max(0, this.clickPulse - dt * 1.8);
+    this.fabric.clickPulse = this.clickPulse;
+    this.fabric.render(this.s, this.d, Math.min(dt, 0.1));
+    if (now - this.lastUi > 100) {
+      this.lastUi = now;
+      this.updateUi(now);
+    }
+    requestAnimationFrame((t) => this.frame(t));
+  }
+
+  // ------------------------------------------------------------ actions
+
+  private train(): void {
+    const evs: GameEvent[] = [];
+    const gained = trainStep(this.s, evs);
+    this.clickPulse = 1;
+    this.fabric.burst();
+    this.handleEvents(evs);
+    const btn = this.el.trainBtn;
+    btn.animate([{ boxShadow: '0 0 0 0 #3ad1ff88' }, { boxShadow: '0 0 0 10px #3ad1ff00' }], { duration: 350 });
+    void gained;
+  }
+
+  private doRebalance(): void {
+    const evs: GameEvent[] = [];
+    if (rebalance(this.s, evs)) this.fabric.flashRehash();
+    this.handleEvents(evs);
+  }
+
+  private onKey(e: KeyboardEvent): void {
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if (document.querySelector('.modal-back')) return;
+    if ((e.key === ' ' || e.key === 't') && level(this.s, 'scheduler') === 0) {
+      e.preventDefault();
+      this.train();
+    } else if (e.key === 'r' && canRebalance(this.s)) {
+      this.doRebalance();
+    }
+  }
+
+  private fitToFabric(): void {
+    // Training GPUs that drive the hottest link exactly to the congestion optimum; the rest serve.
+    const d = this.d;
+    if (d.gpus <= 0 || d.bottleneck !== 'fabric') return;
+    const fabricCap = d.capacity; // = uplinks * linkCap / (1 + h)
+    const nTrain = (d.uOpt * fabricCap) / d.gpuRate;
+    setServingShare(this.s, Math.min(0.95, Math.max(0.05, 1 - nTrain / d.gpus)));
+  }
+
+  // ------------------------------------------------------------ events
+
+  private handleEvents(evs: GameEvent[]): void {
+    for (const e of evs) {
+      switch (e.type) {
+        case 'capability': {
+          const c = CAPABILITIES[e.index];
+          this.toast('cap', `Capability unlocked: ${c.name}`, c.blurb, c.reveals, 7000);
+          this.log('good', `Loss ≤ ${c.threshold}: ${c.name}. ${c.reveals}`);
+          break;
+        }
+        case 'stage': {
+          const msg =
+            e.stage === 1
+              ? 'Chassis installed. Traffic between line cards is now ECMP-hashed across fabric modules — watch for hot links and rebalance.'
+              : 'Leaf-spine fabric online. Every leaf hashes flows across every spine.';
+          this.toast('info', e.stage === 1 ? 'Chassis switch' : 'Leaf-spine fabric', msg, '', 6000);
+          this.log('info', msg);
+          break;
+        }
+        case 'elephantSpawn':
+          this.toast(
+            'warn',
+            'Elephant flow!',
+            'One giant flow is pinned to a single link. Rebalance to split it — kill it before it ends for a bounty.',
+            '',
+            5000,
+          );
+          this.log('warn', 'Elephant flow pinned a link.');
+          break;
+        case 'elephantKilled':
+          this.log('good', `Elephant flow split up. Postmortem bounty: ${money(e.bounty)}.`);
+          break;
+        case 'elephantExpired':
+          this.log('warn', 'Elephant flow finished on its own (no bounty).');
+          break;
+        case 'purchase': {
+          const def = UPGRADE_BY_ID[e.id];
+          if (def.kind === 'tier') this.log('', `Bought ${this.lastName(e.id)}.`);
+          break;
+        }
+        case 'prestige':
+          this.log('good', `Generation ${e.generation} begins. Multiplier ×${e.multiplier.toFixed(2)}.`);
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  private lastName(id: string): string {
+    const def = UPGRADE_BY_ID[id];
+    const t = { ...this.s, levels: { ...this.s.levels, [id]: level(this.s, id) - 1 } } as GameState;
+    return def.name(t);
+  }
+
+  private toast(kind: string, title: string, body: string, reveals: string, ms: number): void {
+    const t = h(
+      `div.toast.${kind || 'info'}`,
+      {},
+      h('div.title', {}, title),
+      body ? h('div.body', {}, body) : null,
+      reveals ? h('div.reveals', {}, '→ ' + reveals) : null,
+    );
+    t.addEventListener('click', () => t.remove());
+    this.toasts.append(t);
+    while (this.toasts.children.length > 3) this.toasts.firstElementChild?.remove();
+    setTimeout(() => {
+      t.classList.add('out');
+      setTimeout(() => t.remove(), 300);
+    }, ms);
+  }
+
+  private log(kind: string, msg: string): void {
+    const li = h(`li${kind ? '.' + kind : ''}` as 'li', {}, h('span.t', {}, clock(this.s.time)), msg);
+    this.logList.prepend(li);
+    while (this.logList.children.length > 60) this.logList.lastElementChild?.remove();
+  }
+
+  // ------------------------------------------------------------ build
+
+  private build(): void {
+    const E = this.el;
+    const stat = (key: string, label: string) => {
+      const v = h('span.v');
+      E[key] = v;
+      return h('div.stat', {}, h('span.k', {}, label), v);
+    };
+    E.gen = h('span.gen');
+    E.saveInd = h('span.save-ind');
+    const header = h(
+      'header.top',
+      {},
+      h('div.brand', {}, h('h1', {}, 'LINE RATE'), E.gen),
+      h(
+        'div.stats',
+        {},
+        stat('tokens', 'Tokens trained'),
+        stat('loss', 'Loss'),
+        stat('money', 'Money'),
+        stat('income', 'Revenue'),
+        stat('thr', 'Throughput'),
+        stat('util', 'GPU utilization'),
+      ),
+      E.saveInd,
+      h('button.icon-btn', { onclick: () => this.showSettings(), title: 'Save, export, import' }, '⚙ Save'),
+    );
+
+    // ---- Model column
+    E.trainBtn = h(
+      'button.train-btn',
+      { onclick: () => this.train() },
+      'Run training step',
+      (E.trainSub = h('span.sub')),
+    );
+    E.sched = h('div.sched.hidden', {}, h('span.dot'), (E.schedText = h('span')));
+    E.lossCanvas = h('canvas.loss-canvas');
+    E.caps = h('ul.caps');
+    E.capProgress = h('div.cap-progress', {}, (E.capBar = h('div')));
+    E.capEta = h('div.cap-eta');
+    const modelCard = h(
+      'section.card',
+      {},
+      h('h2', {}, 'Model', (E.lossAside = h('span.aside'))),
+      E.trainBtn,
+      E.sched,
+      E.lossCanvas,
+    );
+    const capsCard = h('section.card', {}, h('h2', {}, 'Capabilities'), E.caps, E.capProgress, E.capEta);
+
+    E.slider = h('input', { type: 'range', min: 0, max: 100, step: 1, value: 30 }) as HTMLInputElement;
+    E.slider.addEventListener('input', () => {
+      setServingShare(this.s, Number((E.slider as HTMLInputElement).value) / 100);
+    });
+    E.slider.addEventListener('pointerdown', () => (this.sliderDragging = true));
+    E.slider.addEventListener('pointerup', () => (this.sliderDragging = false));
+    E.fitBtn = h('button.btn', { onclick: () => this.fitToFabric(), title: 'Train with just enough GPUs to fill the fabric; serve with the rest' }, 'Fit training to fabric');
+    E.servingCard = h(
+      'section.card.hidden',
+      {},
+      h('h2', {}, 'Cluster split', h('span.aside', {}, 'train ↔ serve')),
+      h(
+        'div.split-row',
+        {},
+        h('span.t', {}, 'Training ', (E.nTrain = h('b'))),
+        h('span.s', {}, 'Serving ', (E.nServe = h('b'))),
+      ),
+      E.slider,
+      (E.splitHint = h('div.hint')),
+      h('div', { style: 'margin-top:8px' }, E.fitBtn),
+    );
+
+    E.prestigeCard = h('section.card.prestige-card.hidden');
+
+    const colModel = h('div.col.col-model', {}, modelCard, capsCard, E.servingCard, E.prestigeCard);
+
+    // ---- Fabric column
+    const canvas = h('canvas.fabric-canvas');
+    this.fabric = new FabricView(canvas);
+    const meter = (key: string, label: string) => {
+      const v = h('div.v');
+      const bar = h('div');
+      E[key] = v;
+      E[key + 'Bar'] = bar;
+      return h('div.meter', {}, h('div.k', {}, label), v, h('div.bar', {}, bar));
+    };
+    E.rebalanceBtn = h('button.btn.primary.hidden', { onclick: () => this.doRebalance(), title: 'Re-hash ECMP flows (R)' }, 'Rebalance ECMP');
+    E.elephant = h('span.elephant-alert.hidden');
+    E.toggles = h('span', { style: 'display:flex;gap:14px;flex-wrap:wrap' });
+    const fabricCard = h(
+      'section.card',
+      {},
+      h('h2', {}, 'Fabric', (E.fabricAside = h('span.aside'))),
+      canvas,
+      h(
+        'div.fabric-stats',
+        {},
+        meter('mHot', 'Hottest link'),
+        meter('mImb', 'ECMP imbalance'),
+        meter('mCong', 'Congestion loss'),
+        meter('mUtil', 'GPU utilization'),
+      ),
+      (E.bottleneck = h('div.bottleneck-note')),
+      h('div.fabric-actions', {}, E.rebalanceBtn, E.elephant, E.toggles),
+    );
+    this.logList = h('ul.log');
+    const logCard = h('section.card', {}, h('h2', {}, 'Event log'), this.logList);
+    const colFabric = h('div.col.col-fabric', {}, fabricCard, logCard);
+
+    // ---- Shop column
+    this.shop = new Shop(
+      () => this.s,
+      (evs) => this.handleEvents(evs),
+    );
+    const shopCard = h('section.card', {}, h('h2', {}, 'Procurement', (E.shopAside = h('span.aside'))), this.shop.root);
+    const colShop = h('div.col.col-shop', {}, shopCard);
+
+    this.toasts = h('div.toasts');
+    this.root.append(header, h('main.grid', {}, colModel, colFabric, colShop), this.toasts);
+  }
+
+  // ------------------------------------------------------------ per-frame UI
+
+  private updateUi(now: number): void {
+    const s = this.s;
+    const d = this.d;
+    const E = this.el;
+    const sched = level(s, 'scheduler') > 0;
+
+    setText(E.gen, `Gen ${s.prestige.generation}${s.prestige.multiplier > 1 ? ` · ×${s.prestige.multiplier.toFixed(2)}` : ''}`);
+    setText(E.tokens, fmt(s.tokens));
+    setText(E.loss, d.loss.toFixed(3));
+    setText(E.money, money(s.money));
+    setText(E.income, money(d.income) + '/s');
+    const effRate = sched ? d.throughput : N.of(0);
+    E.thr.innerHTML = sched ? `${fmt(effRate)}<small> tok/s</small>` : `${fmt(N.mul(d.throughput, K.clickSeconds))}<small> /step</small>`;
+    setText(E.util, d.nTrain > 0 ? pct(d.util) : '—');
+    E.util.style.color = d.util > 0.95 ? '' : d.util > 0.6 ? 'var(--yellow)' : 'var(--red)';
+    const ago = Math.round((Date.now() - this.lastSave) / 1000);
+    setText(E.saveInd, ago < 2 ? 'saved' : `saved ${ago}s ago`);
+
+    // Training controls
+    setHidden(E.trainBtn, sched);
+    reveal(E.sched, sched);
+    setText(E.trainSub, `+${fmt(N.mul(d.throughput, K.clickSeconds))} tokens per step · Space`);
+    setText(E.schedText, `Scheduler running · ${fmt(d.throughput)} tokens/s`);
+    setText(E.lossAside, `L = ${d.loss.toFixed(3)}`);
+    drawLossChart(E.lossCanvas as HTMLCanvasElement, s);
+
+    this.updateCaps(s, d);
+
+    // Serving split
+    reveal(E.servingCard, d.servingUnlocked);
+    if (d.servingUnlocked) {
+      if (!this.sliderDragging) (E.slider as HTMLInputElement).value = String(Math.round(s.servingShare * 100));
+      setText(E.nTrain, `${fmt(d.nTrain)} GPUs`);
+      setText(E.nServe, `${fmt(d.nServe)} GPUs · ${money(N.sub(d.income, N.of(K.grantIncome)))}/s`);
+      const idle = d.nTrain * (1 - d.util);
+      if (d.util < 0.9 && d.nTrain > 0) {
+        E.splitHint.className = 'hint ' + (d.util < 0.6 ? 'bad' : 'warn');
+        setText(
+          E.splitHint,
+          `Training is network-bound: ~${fmt(idle)} GPUs' worth of compute sits idle. Serving GPUs don't touch the training fabric.`,
+        );
+      } else {
+        E.splitHint.className = 'hint';
+        setText(E.splitHint, 'Serving earns money now; training earns capabilities (and better prices) later.');
+      }
+      setHidden(E.fitBtn, !(d.bottleneck === 'fabric' && Math.abs(d.u - d.uOpt) > 0.08));
+    }
+
+    this.updateFabricPanel(s, d);
+    this.updatePrestige(s);
+    this.shop.update(now);
+    setText(E.shopAside, `${fmt(d.gpus)} GPUs`);
+  }
+
+  private updateCaps(s: GameState, d: Derived): void {
+    const E = this.el;
+    const items: HTMLElement[] = [];
+    CAPABILITIES.forEach((c, i) => {
+      const done = i < s.caps;
+      const next = i === s.caps;
+      if (i > s.caps + 1) return;
+      const name = done || next || i === 0 ? c.name : '???';
+      items.push(
+        h(`li${done ? '.done' : next ? '.next' : ''}` as 'li', { title: done ? c.reveals : '' }, h('span.mark'), name, h('span.thr', {}, `L ≤ ${c.threshold}`)),
+      );
+    });
+    const sig = `${s.caps}`;
+    if (E.caps.dataset.sig !== sig) {
+      E.caps.replaceChildren(...items);
+      E.caps.dataset.sig = sig;
+    }
+    const nextCap = CAPABILITIES[s.caps];
+    setHidden(E.capProgress, !nextCap);
+    setHidden(E.capEta, !nextCap);
+    if (nextCap) {
+      const prevT = s.caps > 0 ? N.toNumber(tokensForLoss(CAPABILITIES[s.caps - 1].threshold)) : 0;
+      const nextT = N.toNumber(tokensForLoss(nextCap.threshold));
+      const cur = N.toNumber(s.tokens);
+      const a = Math.log10(1 + prevT);
+      const b = Math.log10(1 + nextT);
+      const frac = Math.min(1, Math.max(0, (Math.log10(1 + cur) - a) / (b - a)));
+      E.capBar.style.width = `${(frac * 100).toFixed(1)}%`;
+      const rate = N.toNumber(d.trainingRate);
+      const left = nextT - cur;
+      setText(
+        E.capEta,
+        rate > 0
+          ? `${fmt(left)} tokens to go · ~${duration(left / rate)} at current rate`
+          : `${fmt(left)} tokens to go`,
+      );
+    }
+  }
+
+  private updateFabricPanel(s: GameState, d: Derived): void {
+    const E = this.el;
+    const stage = s.fabric.stage;
+    setText(E.fabricAside, `${K.linkSpeeds[level(s, 'optics')]}G · ${['ToR', 'chassis', 'leaf-spine'][stage]}`);
+    const m = (key: string, text: string, frac: number, color: string) => {
+      setText(E[key], text);
+      E[key + 'Bar'].style.width = `${Math.min(100, frac * 100).toFixed(1)}%`;
+      E[key + 'Bar'].style.background = color;
+      E[key].style.color = color;
+    };
+    m('mHot', d.nTrain > 0 ? pct(d.uRun) : '—', d.uRun, utilColor(d.uRun));
+    m('mImb', stage === 0 ? 'n/a' : `+${pct(d.imbalance)}`, d.imbalance / 2, d.imbalance > 0.8 ? '#ff5d5d' : d.imbalance > 0.4 ? '#ffc857' : '#39d98a');
+    const cong = 1 - d.phi;
+    m('mCong', pct(cong, 1), cong * 2, cong > 0.2 ? '#ff5d5d' : cong > 0.02 ? '#ffc857' : '#39d98a');
+    m('mUtil', d.nTrain > 0 ? pct(d.util) : '—', d.util, d.util > 0.95 ? '#39d98a' : d.util > 0.6 ? '#ffc857' : '#ff5d5d');
+
+    let note = '';
+    if (d.nTrain <= 0) note = 'No GPUs are training.';
+    else if (d.bottleneck === 'compute') note = 'Compute-bound: the fabric has headroom. More GPUs or faster GPUs pay off.';
+    else if (d.bottleneck === 'ports')
+      note = `Network-bound at the ports: each GPU's ${d.linkSpeed}G link is ${pct(d.u)} loaded. Faster optics or gradient tricks help; more GPUs help only linearly.`;
+    else
+      note = `Network-bound in the fabric: ECMP links are ${pct(d.uRun)} loaded on the hottest path. Add ${stage === 1 ? 'fabric modules' : 'spines'}, rebalance, or move GPUs to serving.`;
+    if (level(s, 'admission') > 0 && s.toggles.admission && d.u > d.uOpt) note += ' Admission control is holding offered load at the optimum.';
+    setText(E.bottleneck, note);
+
+    reveal(E.rebalanceBtn, stage >= 1);
+    const btn = E.rebalanceBtn as HTMLButtonElement;
+    btn.disabled = !canRebalance(s);
+    setText(btn, s.fabric.rebalanceCooldown > 0 ? `Rebalance (${s.fabric.rebalanceCooldown.toFixed(1)}s)` : s.elephant ? 'Split elephant flow' : 'Rebalance ECMP');
+
+    reveal(E.elephant, !!s.elephant);
+    if (s.elephant) setText(E.elephant, `🐘 Elephant flow: +${pct(s.elephant.strength)} imbalance · ${Math.ceil(s.elephant.remaining)}s left`);
+
+    const toggles: [keyof GameState['toggles'], string, string][] = [
+      ['autoRebalance', 'autoRebalance', 'Auto-rebalance'],
+      ['opsAgent', 'opsAgent', 'Ops agent'],
+      ['admission', 'admission', 'Admission control'],
+    ];
+    const owned = toggles.filter(([, id]) => level(s, id) > 0);
+    const sig = owned.map((o) => o[0]).join(',');
+    if (E.toggles.dataset.sig !== sig) {
+      E.toggles.dataset.sig = sig;
+      E.toggles.replaceChildren(
+        ...owned.map(([key, , label]) => {
+          const cb = h('input', { type: 'checkbox' }) as HTMLInputElement;
+          cb.checked = s.toggles[key];
+          cb.addEventListener('change', () => setToggle(this.s, key, cb.checked));
+          cb.dataset.key = key;
+          return h('label.toggle', {}, cb, label);
+        }),
+      );
+    }
+    for (const cb of E.toggles.querySelectorAll('input')) {
+      const key = (cb as HTMLInputElement).dataset.key as keyof GameState['toggles'];
+      (cb as HTMLInputElement).checked = s.toggles[key];
+    }
+  }
+
+  private updatePrestige(s: GameState): void {
+    const E = this.el;
+    const show = s.caps >= PRESTIGE_CAP_INDEX - 1 || s.prestige.generation > 1;
+    reveal(E.prestigeCard, show);
+    if (!show) return;
+    const can = canPrestige(s);
+    const gain = prestigeGain(s);
+    const nextTier = Math.min(K.linkSpeeds.length - 1, s.prestige.maxLinkTier + 1);
+    const sig = `${can}|${gain.toFixed(2)}|${s.prestige.generation}`;
+    if (E.prestigeCard.dataset.sig === sig) return;
+    E.prestigeCard.dataset.sig = sig;
+    E.prestigeCard.replaceChildren(
+      h('h2', {}, 'Next ASIC generation', h('span.aside', {}, `Gen ${s.prestige.generation} → ${s.prestige.generation + 1}`)),
+      can
+        ? h('div.big', {}, `×${s.prestige.multiplier.toFixed(2)} → ×${gain.toFixed(2)}`)
+        : h('div.hint', {}, `Reach ${CAPABILITIES[PRESTIGE_CAP_INDEX - 1].name} (L ≤ ${CAPABILITIES[PRESTIGE_CAP_INDEX - 1].threshold}) to tape out a new switch ASIC.`),
+      h(
+        'ul',
+        {},
+        h('li', {}, 'Multiplier on all training and serving, from log₁₀(lifetime tokens)'),
+        h('li', {}, `Unlocks ${K.linkSpeeds[nextTier]}G optics`),
+        h('li', {}, 'Keeps: multiplier, scheduler firmware, everything you discovered'),
+        h('li', {}, 'Resets: GPUs, fabric, money, tokens, upgrades, capabilities'),
+      ),
+      h(
+        'button.btn.primary',
+        { disabled: !can, onclick: () => this.confirmPrestige() },
+        can ? 'Tape out next ASIC' : 'Locked',
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------ modals
+
+  private modal(title: string, ...body: (Node | string)[]): { close: () => void; box: HTMLElement } {
+    const box = h('div.modal', {}, h('h2', {}, title), ...body);
+    const back = h('div.modal-back', {}, box);
+    const close = () => back.remove();
+    back.addEventListener('click', (e) => {
+      if (e.target === back) close();
+    });
+    document.body.append(back);
+    return { close, box };
+  }
+
+  private confirmPrestige(): void {
+    const gain = prestigeGain(this.s);
+    const m = this.modal(
+      'Tape out the next ASIC?',
+      h('p', {}, `Your cluster resets. You keep a ×${gain.toFixed(2)} multiplier on everything you train and serve, and ${K.linkSpeeds[Math.min(K.linkSpeeds.length - 1, this.s.prestige.maxLinkTier + 1)]}G optics become available.`),
+      h(
+        'div.row',
+        {},
+        h(
+          'button.btn.primary',
+          {
+            onclick: () => {
+              const evs: GameEvent[] = [];
+              this.s = prestige(this.s, evs);
+              this.handleEvents(evs);
+              this.save();
+              m.close();
+              this.toast('cap', `Generation ${this.s.prestige.generation}`, `×${this.s.prestige.multiplier.toFixed(2)} on all training and serving. The scheduler ships in firmware now.`, '', 6000);
+            },
+          },
+          'Tape out',
+        ),
+        h('button.btn', { onclick: () => m.close() }, 'Not yet'),
+      ),
+    );
+  }
+
+  private showSettings(): void {
+    this.save();
+    const exportArea = h('textarea', { readonly: true }) as HTMLTextAreaElement;
+    exportArea.value = exportString(this.s, Date.now());
+    const importArea = h('textarea', { placeholder: 'Paste an export string (LR1:...)' }) as HTMLTextAreaElement;
+    const msg = h('span.msg');
+    const m = this.modal(
+      'Save',
+      h('div.msg', {}, `Autosaves every ${K.autosaveSeconds}s to this browser. Offline progress is capped at ${K.offlineCapSeconds / 3600}h.`),
+      h('h3', { style: 'font-size:12px;color:var(--muted);margin:14px 0 6px' }, 'Export'),
+      exportArea,
+      h(
+        'div.row',
+        {},
+        h(
+          'button.btn',
+          {
+            onclick: async () => {
+              exportArea.select();
+              try {
+                await navigator.clipboard.writeText(exportArea.value);
+                setText(msg, 'Copied.');
+              } catch {
+                document.execCommand('copy');
+                setText(msg, 'Copied.');
+              }
+            },
+          },
+          'Copy',
+        ),
+        msg,
+      ),
+      h('h3', { style: 'font-size:12px;color:var(--muted);margin:14px 0 6px' }, 'Import'),
+      importArea,
+      h(
+        'div.row',
+        {},
+        h(
+          'button.btn.primary',
+          {
+            onclick: () => {
+              try {
+                const { state } = importString(importArea.value);
+                this.s = state;
+                this.save();
+                m.close();
+                this.log('info', 'Save imported.');
+              } catch (err) {
+                setText(msg, `Import failed: ${(err as Error).message}`);
+              }
+            },
+          },
+          'Load save',
+        ),
+        h(
+          'button.btn.danger',
+          {
+            onclick: () => {
+              if (!confirm('Erase all progress and start over?')) return;
+              this.s = initialState((Math.random() * 2 ** 32) >>> 0);
+              this.save();
+              m.close();
+              this.el.caps.dataset.sig = '';
+              this.log('info', 'Hard reset.');
+            },
+          },
+          'Hard reset',
+        ),
+        h('button.btn', { onclick: () => m.close() }, 'Close'),
+      ),
+    );
+  }
+
+  private showAway(sum: OfflineSummary): void {
+    const capped = sum.awaySeconds > sum.seconds + 1;
+    const lossNow = lossAt(this.s.tokens);
+    const rows: [string, string][] = [
+      ['Away', duration(sum.awaySeconds) + (capped ? ` (simulated ${duration(sum.seconds)}, the cap)` : '')],
+      ['Tokens trained', '+' + fmt(sum.tokens)],
+      ['Loss', `${sum.lossBefore.toFixed(3)} → ${lossNow.toFixed(3)}`],
+      ['Money earned', '+' + money(sum.money)],
+    ];
+    if (sum.capabilities.length) rows.push(['Capabilities', sum.capabilities.map((i) => CAPABILITIES[i].name).join(', ')]);
+    if (sum.elephants) rows.push(['Elephant flows', String(sum.elephants)]);
+    if (sum.purchases) rows.push(['Ops agent purchases', String(sum.purchases)]);
+    if (level(this.s, 'scheduler') === 0) rows.push(['Note', 'No scheduler: training only runs while you click.']);
+    const m = this.modal(
+      'While you were away',
+      h('div.away-grid', {}, ...rows.flatMap(([k, v]) => [h('span.k', {}, k), h('span.v', {}, v)])),
+      h('div.row', {}, h('button.btn.primary', { onclick: () => m.close() }, 'Back to work')),
+    );
+    for (const i of sum.capabilities) {
+      const c = CAPABILITIES[i];
+      this.log('good', `(offline) Loss ≤ ${c.threshold}: ${c.name}. ${c.reveals}`);
+    }
+  }
+}
+
+function clock(t: number): string {
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+// Kept for console debugging: window.lineRate.buy('gpu', 5)
+export function exposeDebug(app: App): void {
+  (window as unknown as Record<string, unknown>).lineRate = {
+    app,
+    buy: (id: string, n = 1) => buy(app.s, id, n),
+    give: (m: number) => (app.s.money = N.add(app.s.money, N.of(m))),
+    optimalUtilization,
+  };
+}
