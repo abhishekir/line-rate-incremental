@@ -78,6 +78,10 @@ export interface Snapshot {
   u: number;
   share: number;
   stage: number;
+  /** Users' demand / serving capacity (>1: demand unmet). */
+  demandRatio: number;
+  uPort: number;
+  uFabric: number;
 }
 
 export interface BotResult {
@@ -91,7 +95,7 @@ export interface BotResult {
   finalState: GameState;
 }
 
-const AUTOMATION = new Set(['scheduler', 'autoRebalance', 'opsAgent', 'admission']);
+const AUTOMATION = new Set(['scheduler', 'autoRebalance', 'opsAgent', 'admission', 'autoscaler']);
 
 function tokenRate(s: GameState, cfg: BotConfig): number {
   const d = derive(s);
@@ -151,10 +155,18 @@ function evalBundle(s: GameState, ids: string[], base: number, cfg: BotConfig): 
   return { ids, cost, value: v };
 }
 
+/** The fix the UI's bottleneck note names, so a player sees it before it is half affordable. */
+function namedFix(s: GameState): string | null {
+  const d = derive(s);
+  if (d.nTrain <= 0 || d.bottleneck === 'compute') return null;
+  if (d.bottleneck === 'ports') return 'optics';
+  return s.fabric.stage === 1 ? 'fabricModule' : 'spine';
+}
+
 function visible(s: GameState, id: string, cfg: BotConfig): boolean {
   const def = UPGRADE_BY_ID[id];
   if (!def.unlocked(s)) return false;
-  return !cfg.respectReveal || isRevealed(s, id) || N.gte(N.mul(s.money, 2), def.cost(s));
+  return !cfg.respectReveal || isRevealed(s, id) || N.gte(N.mul(s.money, 2), def.cost(s)) || namedFix(s) === id;
 }
 
 function candidates(s: GameState, cfg: BotConfig): Candidate[] {
@@ -186,6 +198,20 @@ function candidates(s: GameState, cfg: BotConfig): Candidate[] {
     const c = evalBundle(s, [id], base, cfg);
     if (c && c.value > 1e-9) out.push(c);
   }
+  // Compute upgrades can hurt until the network catches up, and network upgrades
+  // do nothing until it is the bottleneck: value the pairs a player would see.
+  const relief = ['optics', 'comm', 'fabricModule', 'spine', 'buffers', 'ecn', 'hashing'];
+  const compute = ['precision', 'kernels'];
+  for (const a of relief) {
+    for (const b of compute) {
+      if (!visible(s, a, cfg) || !visible(s, b, cfg)) continue;
+      const ba = buyBlocker(s, a);
+      const bb = buyBlocker(s, b);
+      if ((ba && ba !== 'Not enough money') || (bb && bb !== 'Not enough money')) continue;
+      const c = evalBundle(s, [a, b], base, cfg);
+      if (c && c.value > 1e-9) out.push(c);
+    }
+  }
   // Topology is also worth it when ports are nearly exhausted for the stage.
   if (UPGRADE_BY_ID.topology.unlocked(s) && level(s, 'topology') < 2 && level(s, portId) >= UPGRADE_BY_ID[portId].max(s)) {
     const c = evalBundle(s, ['topology', 'gpu'], base, cfg);
@@ -213,9 +239,11 @@ export function decide(
     cands.sort((a, b) => b.value / b.cost - a.value / a.cost);
     const top = cands[0];
     const wait = (top.cost - money) / income;
+    // A player saves longer for the fix the bottleneck note names.
+    const patience = top.ids.includes(namedFix(s) ?? '') ? 110 : 60;
     let pick: Candidate | undefined;
     if (top.cost <= money) pick = top;
-    else if (wait > 60) {
+    else if (wait > patience) {
       // Too far off; take the best thing we can afford now instead of idling.
       pick = cands.find((c) => c.cost <= money && c.value !== Infinity);
     }
@@ -400,6 +428,9 @@ function snap(s: GameState, run: number): Snapshot {
     u: d.u,
     share: s.servingShare,
     stage: s.fabric.stage,
+    demandRatio: N.toNumber(d.servingCapacity) > 0 ? N.toNumber(d.servingDemand) / N.toNumber(d.servingCapacity) : 0,
+    uPort: d.uPort,
+    uFabric: d.uFabric,
   };
 }
 

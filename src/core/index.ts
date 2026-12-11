@@ -8,6 +8,6 @@ export * from './offline';
 export * from './progress';
 export * from './save';
 export * from './state';
-export { step, tick, runOpsAgent } from './tick';
+export { step, tick, runOpsAgent, autoscale } from './tick';
 export * from './defs/capabilities';
 export * from './defs/upgrades';

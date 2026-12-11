@@ -94,8 +94,15 @@ export function buyMax(s: GameState, id: string, events?: EventSink): number {
   return buy(s, id, Math.max(1, maxBuyable(s, id)), events);
 }
 
+/** The split slider. With the autoscaler running it sets the serving budget. */
 export function setServingShare(s: GameState, share: number): void {
-  s.servingShare = Math.min(1, Math.max(0, share));
+  const x = Math.min(1, Math.max(0, share));
+  s.servingShare = x;
+  s.servingMax = x;
+}
+
+export function autoscalerActive(s: GameState): boolean {
+  return level(s, 'autoscaler') > 0 && s.toggles.autoscaler;
 }
 
 export function canRebalance(s: GameState): boolean {

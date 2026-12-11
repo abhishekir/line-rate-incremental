@@ -14,7 +14,9 @@ export function checkCapabilities(s: GameState, events?: EventSink): void {
     s.caps++;
     s.revealed[`cap:${CAPABILITIES[s.caps - 1].id}`] = true;
     emit(events, { type: 'capability', index: s.caps - 1 });
-    if (s.caps === 1 && s.servingShare === 0) s.servingShare = K.defaultServingShare;
+    // A launch: users pile in for a while.
+    s.hype = Math.max(s.hype, K.serving.hype.boost);
+    if (s.caps === 1 && s.servingShare === 0) s.servingShare = Math.min(K.defaultServingShare, s.servingMax);
   }
 }
 

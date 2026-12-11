@@ -11,7 +11,7 @@ import { N } from './num';
 import type { GameState } from './state';
 import { initialState } from './state';
 
-export const SAVE_VERSION = 1;
+export const SAVE_VERSION = 2;
 export const SAVE_KEY = 'line-rate-save';
 const EXPORT_PREFIX = 'LR1:';
 
@@ -29,7 +29,28 @@ export type Migration = (state: any) => any;
  *   1: (st) => ({ ...st, newField: deriveFrom(st) }),
  * Fields that only need a default don't need a migration: mergeDefaults fills them.
  */
-export const MIGRATIONS: Record<number, Migration> = {};
+export const MIGRATIONS: Record<number, Migration> = {
+  // v1 → v2: uplinks were an aggregate link count (6 per fabric module, 16 per
+  // spine); now the fabric counts modules, each wired to every line card / leaf.
+  // The single "serving" tier split into batching and KV-cache tiers.
+  1: (st) => {
+    const f = st.fabric ?? {};
+    const up = Number(f.uplinks) || 0;
+    const stage = Number(f.stage) || 0;
+    const modules =
+      stage === 1 ? Math.min(12, Math.max(2, Math.round(up / 6))) : stage === 2 ? Math.min(12, Math.max(2, Math.round(up / 16))) : 0;
+    const { uplinks: _drop, ...fabric } = f;
+    const levels = { ...(st.levels ?? {}) };
+    const serving = Number(levels.serving) || 0;
+    delete levels.serving;
+    if (serving > 0) levels.batching = 1;
+    if (serving > 1) levels.kvcache = serving - 1;
+    // Module purchases now index costs from 0 per stage.
+    if (stage === 1) levels.fabricModule = Math.max(0, modules - 2);
+    if (stage === 2) levels.spine = Math.max(0, modules - 2);
+    return { ...st, fabric: { ...fabric, modules }, levels };
+  },
+};
 
 const NUM_PATHS: (string[])[] = [['money'], ['tokens'], ['lifetimeTokens'], ['stats', 'bestTokens']];
 
