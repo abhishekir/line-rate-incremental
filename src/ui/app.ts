@@ -465,7 +465,7 @@ export class App {
       setText(
         E.capEta,
         rate > 0
-          ? `${fmt(left)} tokens to go · ~${duration(left / rate)} at current rate`
+          ? `${fmt(left)} tokens to go · ${left / rate < 1 ? "<1s" : "~" + duration(left / rate)} at current rate`
           : `${fmt(left)} tokens to go`,
       );
     }
