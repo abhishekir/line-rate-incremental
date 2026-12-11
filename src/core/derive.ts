@@ -71,7 +71,7 @@ export interface Derived {
   /** batch / (batch + batchHalf): decode is memory-bound at small batch. */
   servingEff: number;
   disagg: boolean;
-  /** Tokens/s one serving GPU can produce (incl. generation multiplier). */
+  /** Tokens/s one serving GPU can produce. */
   servePerGpu: number;
   /** Tokens/s all serving GPUs could produce. */
   servingCapacity: Num;
@@ -111,7 +111,9 @@ export function servingBatch(s: GameState): number {
     K.serving.kvSlots *
     FX.batching[level(s, 'batching')] *
     FX.kvcache[level(s, 'kvcache')] *
-    FX.hbm[level(s, 'hbm')]
+    FX.hbm[level(s, 'hbm')] *
+    FX.kvoffload[level(s, 'kvoffload')] *
+    Math.pow(K.prestige.hbmGain, level(s, 'accel'))
   );
 }
 
@@ -123,8 +125,10 @@ export function derive(s: GameState): Derived {
   const nServe = gpus * share;
   const nTrain = gpus - nServe;
 
-  const gpuRate = K.gpuBaseRate * computeMult(s);
-  const genMult = s.prestige.multiplier;
+  const gpuRate = K.gpuBaseRate * computeMult(s) * Math.pow(K.prestige.computeGain, level(s, 'accel'));
+  // Algorithmic efficiency: carried across generations, it multiplies what each
+  // trained token is worth. It touches neither the network nor serving.
+  const algo = s.prestige.multiplier;
   const linkSpeed = K.linkSpeeds[level(s, 'optics')];
   const linkCap = linkSpeed * K.tokensPerGbps * FX.comm[level(s, 'comm')];
 
@@ -181,20 +185,19 @@ export function derive(s: GameState): Derived {
   const capacity = u > 0 ? demand / u : Infinity;
   const raw = demand * delivered;
   const util = nTrain > 0 ? delivered : 0;
-  // The generation multiplier scales delivered work, after the compute/fabric min(),
-  // so the network balance of a run is the same in every generation.
-  const throughput = N.of(raw * genMult);
+  // Algorithmic efficiency scales delivered work after the compute/fabric min():
+  // the hardware generations, not this, decide the network balance.
+  const throughput = N.of(raw * algo);
   const trainingRate = level(s, 'scheduler') > 0 ? throughput : N.zero;
 
   // ---- Serving revenue ----
   // KV transfers over a congested fabric delay first tokens: serving slows with it.
-  const servePerGpu = decodePerGpu * (disagg ? delivered : 1) * genMult;
+  const servePerGpu = decodePerGpu * (disagg ? delivered : 1);
   const servingCap = nServe * servePerGpu;
   const userDemand = servingUnlocked
     ? K.serving.demand.d0 *
       Math.pow(8 / loss, K.serving.demand.q) *
       capDemandMult(s.caps) *
-      genMult *
       (1 + s.hype)
     : 0;
   const served = Math.min(servingCap, userDemand);

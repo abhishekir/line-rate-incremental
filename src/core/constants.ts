@@ -17,15 +17,18 @@ export const K = {
   gpuBaseRate: 400,
 
   // ---- Fabric ----
-  /** Link speeds (Gbps) by optics tier. Layer 1 reaches index 2; prestige unlocks the next. */
-  linkSpeeds: [10, 25, 100, 400, 800, 1600],
   /**
-   * Optics refresh cost per link (GPU ports + lit uplinks), by target tier.
-   * Re-cabling a big cluster costs more: upgrade before you scale out.
+   * Link speeds (Gbps) by optics tier. Generation 1's switch drives up to 25G;
+   * every switch-ASIC refresh adds the next tier (×2 per port).
    */
-  opticsPerLink: [50, 1.5e5, 1e9, 3e12, 3e15],
+  linkSpeeds: [10, 25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600],
+  /**
+   * Optics refresh cost per link (GPU ports + lit uplinks), indexed by the
+   * current tier. Re-cabling a big cluster costs more: upgrade before you scale out.
+   */
+  opticsPerLink: [50, 2e4, 2e6, 2e7, 2e8, 2e9, 2e10, 2e11, 2e12, 2e13, 2e14],
   /** Highest optics tier reachable in generation 1. */
-  baseMaxLinkTier: 2,
+  baseMaxLinkTier: 1,
   /** Training tokens/s one Gbps of link carries (gradient traffic per token). */
   tokensPerGbps: 55,
   /** Ports per stage: [start, per purchase, max] */
@@ -93,7 +96,7 @@ export const K = {
     batchHalf: 18,
     /**
      * User demand, tokens/s: d0 * (8 / L)^q * capability demand multipliers
-     * * generation multiplier * (1 + hype). Serving beyond demand earns nothing.
+     * * (1 + hype). Serving beyond demand earns nothing.
      */
     demand: { d0: 400, q: 4 },
     /** A capability launch adds this much hype; it decays with time constant tau (s). */
@@ -107,7 +110,21 @@ export const K = {
   },
 
   // ---- Prestige ----
-  prestige: { a: 1, b: 5, researchBonus: 1.5 },
+  prestige: {
+    /** Generation 1 refreshes at this many capabilities; each later one needs one more. */
+    firstGate: 6,
+    /** Algorithmic efficiency carried into the next generation, per refresh. */
+    algoGain: 2.5,
+    /** Extra algorithmic gain per capability reached past the gate. */
+    pastGate: 1.5,
+    /** Each accelerator generation: per-GPU compute and HBM multipliers. */
+    computeGain: 2,
+    hbmGain: 1.5,
+    /** Swapping the fleet to the next accelerator: cost per GPU, by current accelerator level. */
+    accelPerGpu: [1e5, 1e7, 6e7, 4e8, 3e9, 2e10, 1.5e11, 1e12, 7e12, 5e13, 3.5e14],
+    /** Optics tiers a build climbs per generation (start = top − this). */
+    tiersPerRun: 2,
+  },
 
   // ---- Offline ----
   offlineCapSeconds: 8 * 3600,

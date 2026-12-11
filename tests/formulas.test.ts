@@ -7,7 +7,6 @@ import {
   lossAt,
   N,
   optimalUtilization,
-  prestigeMultiplier,
   tokensForLoss,
   geoCost,
   geoCostBulk,
@@ -103,12 +102,5 @@ describe('costs and prestige', () => {
     const n = geoMaxAffordable(10, 1.07, 3, money);
     expect(N.toNumber(geoCostBulk(10, 1.07, 3, n))).toBeLessThanOrEqual(12345);
     expect(N.toNumber(geoCostBulk(10, 1.07, 3, n + 1))).toBeGreaterThan(12345);
-  });
-
-  it('prestige multiplier grows with log10 of lifetime tokens', () => {
-    expect(prestigeMultiplier(N.of(10))).toBe(1);
-    const m9 = prestigeMultiplier(N.of(1e9));
-    const m10 = prestigeMultiplier(N.of(1e10));
-    expect(m10 - m9).toBeCloseTo(K.prestige.a, 10);
   });
 });

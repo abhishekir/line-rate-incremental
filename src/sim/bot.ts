@@ -14,6 +14,9 @@ import {
   buyBlocker,
   canPrestige,
   canRebalance,
+  gateCaps,
+  generationName,
+  refreshHardwareGain,
   cloneState,
   derive,
   initialState,
@@ -37,7 +40,7 @@ export interface BotConfig {
   decisionEvery: number;
   /** Weight of tokens vs money in the objective. */
   tokenWeight: number;
-  /** Prestige this many seconds after it unlocks unless "Research" lands first. */
+  /** Refresh this many seconds after it unlocks unless the next capability lands first. */
   prestigeWait: number;
   /** Only consider upgrades the UI would show. */
   respectReveal: boolean;
@@ -54,7 +57,7 @@ export const DEFAULT_BOT: BotConfig = {
   rebalanceSkew: 0.4,
   decisionEvery: 1,
   tokenWeight: 0.5,
-  prestigeWait: 600,
+  prestigeWait: 300,
   respectReveal: true,
   naive: false,
 };
@@ -89,7 +92,13 @@ export interface BotResult {
   snapshots: Snapshot[];
   /** Longest stretch without a purchase, per run: [seconds, ending at t]. */
   maxGap: { run: number; gap: number; at: number }[];
-  runs: { run: number; duration: number; prestigeMult: number }[];
+  runs: {
+    run: number;
+    duration: number;
+    prestigeMult: number;
+    /** End of run: what bound training, and what the next refresh is. */
+    end?: { util: number; uPort: number; uFabric: number; knee: number; next: string; hwGain: number; gpus: number };
+  }[];
   /** Money spent per upgrade id, per run. */
   spend: Record<number, Record<string, { count: number; money: number }>>;
   finalState: GameState;
@@ -201,7 +210,7 @@ function candidates(s: GameState, cfg: BotConfig): Candidate[] {
   // Compute upgrades can hurt until the network catches up, and network upgrades
   // do nothing until it is the bottleneck: value the pairs a player would see.
   const relief = ['optics', 'comm', 'fabricModule', 'spine', 'buffers', 'ecn', 'hashing'];
-  const compute = ['precision', 'kernels'];
+  const compute = ['precision', 'kernels', 'accel'];
   for (const a of relief) {
     for (const b of compute) {
       if (!visible(s, a, cfg) || !visible(s, b, cfg)) continue;
@@ -351,7 +360,7 @@ export function runBot(opts: {
       switch (e.type) {
         case 'capability':
           log(`capability ${e.index + 1}: ${CAPABILITIES[e.index].name} (L≤${CAPABILITIES[e.index].threshold})`);
-          if (e.index + 1 >= 6 && prestigeAt < 0) prestigeAt = s.time + cfg.prestigeWait;
+          if (e.index + 1 >= gateCaps(s.prestige.generation) && prestigeAt < 0) prestigeAt = s.time + cfg.prestigeWait;
           break;
         case 'purchase': {
           const def = UPGRADE_BY_ID[e.id];
@@ -381,14 +390,26 @@ export function runBot(opts: {
       snapshots.push(snap(s, run));
     }
 
-    if (canPrestige(s) && (s.caps >= 7 || (prestigeAt >= 0 && s.time >= prestigeAt))) {
+    if (canPrestige(s) && (s.caps > gateCaps(s.prestige.generation) || (prestigeAt >= 0 && s.time >= prestigeAt))) {
       const gap = s.time - lastPurchase;
       if (gap > worstGap.gap) worstGap = { gap, at: s.time };
       maxGap.push({ run, ...worstGap });
       const mult = prestigeGain(s);
-      log(`PRESTIGE → generation ${s.prestige.generation + 1}, multiplier ×${mult.toFixed(2)}`);
+      const d = derive(s);
+      const next = 'network';
+      const hwGain = refreshHardwareGain(s);
+      log(
+        `REFRESH → gen ${s.prestige.generation + 1} ${generationName(s.prestige.generation + 1)}; ` +
+          `algo ×${mult.toPrecision(3)}; end util ${(d.util * 100).toFixed(0)}% uPort ${d.uPort.toFixed(2)} uFab ${d.uFabric.toFixed(2)}; ` +
+          `hardware gain at this cluster ×${hwGain.toFixed(2)}`,
+      );
       snapshots.push(snap(s, run));
-      runs.push({ run, duration: s.time, prestigeMult: mult });
+      runs.push({
+        run,
+        duration: s.time,
+        prestigeMult: mult,
+        end: { util: d.util, uPort: d.uPort, uFabric: d.uFabric, knee: d.knee, next, hwGain, gpus: d.gpus },
+      });
       if (run >= runsWanted) break;
       s = prestige(s, events);
       run++;

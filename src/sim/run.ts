@@ -65,7 +65,8 @@ console.log('\n--- summary ---');
 for (const r of res.runs) {
   const g = res.maxGap.find((x) => x.run === r.run);
   console.log(
-    `run ${r.run}: ${fmtT(r.duration).trim()} to prestige (×${Number.isFinite(r.prestigeMult) ? r.prestigeMult.toFixed(2) : '—'}), longest gap without a purchase ${g ? g.gap.toFixed(0) : '?'}s (ending ${g ? fmtT(g.at).trim() : '?'})`,
+    `run ${r.run}: ${fmtT(r.duration).trim()} to refresh (algo ×${Number.isFinite(r.prestigeMult) ? r.prestigeMult.toPrecision(3) : '—'}), longest gap without a purchase ${g ? g.gap.toFixed(0) : '?'}s (ending ${g ? fmtT(g.at).trim() : '?'})` +
+      (r.end ? ` | end util ${(r.end.util * 100).toFixed(0)}%, next ${r.end.next} ×${r.end.hwGain.toFixed(2)}, ${r.end.gpus} GPUs` : ''),
   );
 }
 console.log(`(simulated in ${elapsed} ms)`);

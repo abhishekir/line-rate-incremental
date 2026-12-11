@@ -4,6 +4,7 @@ import type { Num } from '../num';
 import { N } from '../num';
 import type { GameState } from '../state';
 import { level } from '../state';
+import { accelName, maxAccel, maxLinkTier, tierLabel } from './generations';
 
 export type Category = 'compute' | 'fabric' | 'efficiency' | 'serving' | 'automation';
 
@@ -38,6 +39,7 @@ export const FX = {
   batching: [1, 1.6], // continuous batching
   kvcache: [1, 2.5, 5, 7.5], // PagedAttention, FP8 KV cache, prefix caching
   hbm: [1, 1.76], // high-memory refresh (80 → 141 GB per GPU)
+  kvoffload: [1, 1.5], // KV-cache offload to host memory
 };
 
 interface TierSpec {
@@ -166,6 +168,18 @@ export const UPGRADES: UpgradeDef[] = [
     },
     (s) => s.caps >= 1,
   ),
+  {
+    id: 'accel',
+    category: 'compute',
+    kind: 'tier',
+    name: (s) => `${accelName(level(s, 'accel') + 1)}s`,
+    desc: (s) =>
+      `New accelerator: swap all ${level(s, 'gpu')} GPUs. ×${K.prestige.computeGain} compute and ×${K.prestige.hbmGain} HBM per GPU, so ×${K.prestige.computeGain} the gradient traffic per port. GPUs bought later ship as this model.`,
+    max: (s) => maxAccel(s.prestige.generation),
+    cost: (s) => N.of((K.prestige.accelPerGpu[level(s, 'accel')] ?? Infinity) * Math.max(1, level(s, 'gpu'))),
+    unlocked: (s) => maxAccel(s.prestige.generation) > 0 && s.caps >= 2,
+    hideWhenMaxed: true,
+  },
 
   // ---------------- Fabric ----------------
   repeat(
@@ -255,10 +269,10 @@ export const UPGRADES: UpgradeDef[] = [
     id: 'optics',
     category: 'fabric',
     kind: 'tier',
-    name: (s) => `${K.linkSpeeds[level(s, 'optics') + 1]}G optics`,
+    name: (s) => `${tierLabel(level(s, 'optics') + 1)} optics`,
     desc: (s) =>
-      `Re-cable all ${Math.max(8, fabricLinks(s))} links: ${K.linkSpeeds[level(s, 'optics')]}G → ${K.linkSpeeds[level(s, 'optics') + 1]}G. Priced per link.`,
-    max: (s) => s.prestige.maxLinkTier,
+      `Re-cable all ${Math.max(8, fabricLinks(s))} links: ${tierLabel(level(s, 'optics'))} → ${tierLabel(level(s, 'optics') + 1)}. Priced per link.`,
+    max: (s) => maxLinkTier(s.prestige.generation),
     cost: (s) => N.of((K.opticsPerLink[level(s, 'optics')] ?? Infinity) * Math.max(8, fabricLinks(s))),
     unlocked: (s) => level(s, 'gpu') >= 2 || level(s, 'optics') > 0,
     hideWhenMaxed: true,
@@ -359,6 +373,16 @@ export const UPGRADES: UpgradeDef[] = [
       costs: [3e7],
     },
     (s) => s.caps >= 5,
+  ),
+  tier(
+    'kvoffload',
+    'serving',
+    {
+      names: ['KV-cache offload'],
+      descs: ['Idle agent sessions park their KV cache in host memory and page back in on the next turn: batch ×1.5.'],
+      costs: [2e9],
+    },
+    (s) => s.caps >= 8,
   ),
 
   // ---------------- Automation ----------------

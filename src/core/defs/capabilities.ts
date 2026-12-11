@@ -11,6 +11,8 @@ export interface CapabilityDef {
   blurb: string;
   /** What it reveals in the game (shown in the unlock toast). */
   reveals: string;
+  /** Multiplies the algorithmic-efficiency gain of this generation's refresh once reached. */
+  refreshBonus?: number;
 }
 
 export const CAPABILITIES: CapabilityDef[] = [
@@ -66,18 +68,63 @@ export const CAPABILITIES: CapabilityDef[] = [
     incomeMult: 2.5,
     demandMult: 3,
     blurb: 'Plans ahead. Notices the job scheduler is overrunning the fabric.',
-    reveals: 'Admission control, and the next ASIC generation (prestige).',
+    reveals: 'Admission control: the scheduler stops overrunning the fabric.',
   },
   {
     id: 'research',
     name: 'Research',
-    threshold: 2.5,
+    threshold: 2.7,
     incomeMult: 3,
     demandMult: 2,
-    blurb: 'Proposes a better switch ASIC. You should listen.',
-    reveals: 'Prestige gain ×1.5.',
+    blurb: 'Reads papers faster than you. Labs start paying for it.',
+    reveals: 'Research customers: serving price ×3.',
+  },
+  // Beyond Research: each later generation reaches one of these first.
+  {
+    id: 'agents',
+    name: 'Long-horizon agents',
+    threshold: 2.5,
+    incomeMult: 2,
+    demandMult: 2.5,
+    blurb: 'Works for hours on one task. Sessions keep their context the whole time.',
+    reveals: 'KV-cache offload: park idle sessions’ KV cache in host memory.',
+  },
+  {
+    id: 'chips',
+    name: 'Chip design',
+    threshold: 2.33,
+    incomeMult: 2,
+    demandMult: 2,
+    blurb: 'Floorplans a switch ASIC and fixes your kernels while it waits.',
+    reveals: 'Co-design: this generation’s refresh carries ×1.25 more algorithmic efficiency.',
+    refreshBonus: 1.25,
+  },
+  {
+    id: 'science',
+    name: 'Scientific discovery',
+    threshold: 2.2,
+    incomeMult: 3,
+    demandMult: 3,
+    blurb: 'Proposes experiments that work. Every lab wants a seat.',
+    reveals: 'Science customers: price ×3, demand ×3.',
+  },
+  {
+    id: 'airesearch',
+    name: 'Automated AI research',
+    threshold: 2.09,
+    incomeMult: 2.5,
+    demandMult: 2,
+    blurb: 'Runs its own ablations overnight.',
+    reveals: 'Its ideas carry over: this generation’s refresh carries ×1.5 more algorithmic efficiency.',
+    refreshBonus: 1.5,
+  },
+  {
+    id: 'openended',
+    name: 'Open-ended discovery',
+    threshold: 2.0,
+    incomeMult: 3,
+    demandMult: 2,
+    blurb: 'Finds questions nobody asked. The frontier of this layer.',
+    reveals: 'Price ×3. Every refresh from here needs this capability.',
   },
 ];
-
-export const PRESTIGE_CAP_INDEX = 6; // caps >= 6 ("Reasoning") unlocks prestige
-export const RESEARCH_CAP_INDEX = 7;

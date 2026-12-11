@@ -23,7 +23,7 @@ export interface GameState {
   money: Num;
   /** Tokens trained in this run (drives loss). */
   tokens: Num;
-  /** Tokens trained across all runs (drives prestige multiplier). */
+  /** Tokens trained across all runs. */
   lifetimeTokens: Num;
   /** Share of GPUs serving users, 0..1. */
   servingShare: number;
@@ -61,9 +61,12 @@ export interface GameState {
   autoscaleTimer: number;
 
   prestige: {
+    /** Current generation, 1-based. Its hardware follows from it (see defs/generations). */
     generation: number;
+    /** Algorithmic efficiency: every trained token counts this many times. Compounds per refresh. */
     multiplier: number;
-    maxLinkTier: number;
+    /** Finished generations, oldest first. */
+    history: GenerationRecord[];
   };
 
   /** UI discovery memory: ids of revealed panels/upgrades. Survives prestige. */
@@ -80,6 +83,18 @@ export interface GameState {
     purchases: number;
     bestTokens: Num;
   };
+}
+
+export interface GenerationRecord {
+  gen: number;
+  /** Sim seconds the generation lasted; null for generations played before records existed. */
+  time: number | null;
+  /** Capabilities reached. */
+  caps: number | null;
+  /** Final loss. */
+  loss: number | null;
+  /** Algorithmic efficiency multiplier carried out of it. */
+  gainedMult: number | null;
 }
 
 export function initialState(seed = 12345): GameState {
@@ -110,7 +125,7 @@ export function initialState(seed = 12345): GameState {
     toggles: { opsAgent: true, admission: true, autoRebalance: true, autoscaler: true },
     opsTimer: 0,
     autoscaleTimer: 0,
-    prestige: { generation: 1, multiplier: 1, maxLinkTier: K.baseMaxLinkTier },
+    prestige: { generation: 1, multiplier: 1, history: [] },
     revealed: {},
     lossHistory: [],
     stats: {
