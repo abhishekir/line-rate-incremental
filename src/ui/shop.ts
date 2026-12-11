@@ -212,8 +212,10 @@ function effectNodes(s: GameState, def: UpgradeDef): Node[] {
   if (level(s, 'scheduler') > 0 || def.id !== 'scheduler') part(p.dTok, 'tok/s');
   part(p.dInc, '$/s');
   if (!out.length && def.id === 'gpu') out.push(h('span.down', {}, 'no gain: fabric saturated'));
-  else if (!out.length && (def.category === 'efficiency' || def.id === 'optics')) {
+  else if (!out.length && (def.category === 'efficiency' || def.id === 'optics' || def.id === 'fabricModule' || def.id === 'spine')) {
     out.push(document.createTextNode(def.id === 'hashing' ? 'helps when ECMP is the bottleneck' : 'helps when network-bound'));
+  } else if (!out.length && def.category === 'serving') {
+    out.push(document.createTextNode('helps when users outnumber serving capacity'));
   }
   return out;
 }
