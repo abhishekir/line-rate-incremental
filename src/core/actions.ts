@@ -4,15 +4,16 @@
  */
 import { K } from './constants';
 import { derive } from './derive';
-import { PRESTIGE_CAP_INDEX, RESEARCH_CAP_INDEX } from './defs/capabilities';
+import { CAPABILITIES } from './defs/capabilities';
+import { gateCaps, maxLinkTier, startAccel, startLinkTier } from './defs/generations';
 import { PURCHASE_EFFECTS, UPGRADE_BY_ID, type UpgradeDef } from './defs/upgrades';
 import { emit, type EventSink } from './events';
-import { geoCostBulk, geoMaxAffordable, prestigeMultiplier } from './formulas';
+import { geoCostBulk, geoMaxAffordable, lossAt } from './formulas';
 import type { Num } from './num';
 import { N } from './num';
 import { nextRandom } from './rng';
 import type { GameState } from './state';
-import { initialState, level } from './state';
+import { cloneState, initialState, level } from './state';
 import { checkCapabilities } from './progress';
 
 /** Manual "Run training step": one step's worth of training throughput. */
@@ -149,32 +150,61 @@ export function setToggle(s: GameState, key: keyof GameState['toggles'], on: boo
 // ---------------- Prestige ----------------
 
 export function canPrestige(s: GameState): boolean {
-  return s.caps >= PRESTIGE_CAP_INDEX;
+  return s.caps >= gateCaps(s.prestige.generation);
 }
 
+/** Algorithmic-efficiency factor this refresh adds (×, before compounding). */
+export function refreshGainFactor(s: GameState): number {
+  const past = Math.max(0, s.caps - gateCaps(s.prestige.generation));
+  let f = K.prestige.algoGain * Math.pow(K.prestige.pastGate, past);
+  for (let i = 0; i < s.caps && i < CAPABILITIES.length; i++) f *= CAPABILITIES[i].refreshBonus ?? 1;
+  return f;
+}
+
+/** Algorithmic efficiency the next generation starts with. */
 export function prestigeGain(s: GameState): number {
-  const bonus = s.caps >= RESEARCH_CAP_INDEX ? K.prestige.researchBonus : 1;
-  return Math.max(s.prestige.multiplier, prestigeMultiplier(s.lifetimeTokens, bonus));
+  return s.prestige.multiplier * refreshGainFactor(s);
 }
 
-/** "Next ASIC generation": reset the run, keep the multiplier and unlock the next link tier. */
+/**
+ * Training throughput of today's cluster re-cabled at the next switch ASIC's
+ * top port speed, relative to now (algorithmic gain excluded): how much the
+ * network is holding this build back.
+ */
+export function refreshHardwareGain(s: GameState): number {
+  const before = derive(s);
+  const t = cloneState(s);
+  t.prestige.generation += 1;
+  t.levels.optics = maxLinkTier(t.prestige.generation);
+  const after = derive(t);
+  const b = N.toNumber(before.throughput);
+  return b > 0 ? N.toNumber(after.throughput) / b : 1;
+}
+
+/** Next switch ASIC: reset the build, carry algorithmic efficiency, unlock the next port speed and accelerator. */
 export function prestige(s: GameState, events?: EventSink): GameState {
   if (!canPrestige(s)) return s;
   const mult = prestigeGain(s);
+  const gen = s.prestige.generation + 1;
   const fresh = initialState(s.rng);
   fresh.totalTime = s.totalTime;
   fresh.rng = s.rng;
   fresh.lifetimeTokens = s.lifetimeTokens;
   fresh.prestige = {
-    generation: s.prestige.generation + 1,
+    generation: gen,
     multiplier: mult,
-    maxLinkTier: Math.min(K.linkSpeeds.length - 1, s.prestige.maxLinkTier + 1),
+    history: [
+      ...s.prestige.history,
+      { gen: s.prestige.generation, time: s.time, caps: s.caps, loss: lossAt(s.tokens), gainedMult: mult },
+    ],
   };
+  fresh.levels.optics = startLinkTier(gen);
+  fresh.levels.accel = startAccel(gen);
   fresh.revealed = s.revealed;
   fresh.toggles = s.toggles;
   fresh.stats = { ...s.stats, bestTokens: N.max(s.stats.bestTokens, s.tokens) };
   // The scheduler is burned into firmware: later generations start automated.
   fresh.levels.scheduler = 1;
-  emit(events, { type: 'prestige', generation: fresh.prestige.generation, multiplier: mult });
+  emit(events, { type: 'prestige', generation: gen, multiplier: mult });
   return fresh;
 }

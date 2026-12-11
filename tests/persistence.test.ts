@@ -19,6 +19,12 @@ import {
   step,
   tick,
   trainStep,
+  gateCaps,
+  lossAt,
+  maxAccel,
+  maxLinkTier,
+  refreshGainFactor,
+  UPGRADE_BY_ID,
   type GameState,
 } from '../src/core';
 import { runBot } from '../src/sim/bot';
@@ -58,7 +64,7 @@ describe('save / load', () => {
   });
 
   it('migrates v1 saves: aggregate uplinks become fabric modules, serving splits into tiers', () => {
-    const v1 = serialize(initialState(3), 1000).replace('"v":2', '"v":1');
+    const v1 = serialize(initialState(3), 1000).replace(`"v":${SAVE_VERSION}`, '"v":1');
     const env = JSON.parse(v1);
     env.state.fabric = { ...env.state.fabric, stage: 1, ports: 48, uplinks: 24 };
     delete env.state.fabric.modules;
@@ -72,6 +78,19 @@ describe('save / load', () => {
     expect(state.levels.serving).toBeUndefined();
     expect(state.toggles.autoscaler).toBe(true);
     expect(state.hype).toBe(0);
+  });
+
+  it('migrates v2 saves: old generations map to switch ASIC generations, optics keep their speed', () => {
+    const env = JSON.parse(serialize(initialState(3), 1000).replace(`"v":${SAVE_VERSION}`, '"v":2'));
+    env.state.prestige = { generation: 4, multiplier: 5.7, maxLinkTier: 5 };
+    env.state.levels = { gpu: 300, optics: 3 }; // old tier 3 = 400G
+    const { state } = deserialize(JSON.stringify(env));
+    expect(K.linkSpeeds[state.levels.optics]).toBe(400);
+    expect(state.levels.accel).toBe(2);
+    expect(state.prestige.generation).toBe(4);
+    expect(state.prestige.multiplier).toBe(27);
+    expect(state.prestige.history.map((r) => r.gen)).toEqual([1, 2, 3]);
+    expect('maxLinkTier' in state.prestige).toBe(false);
   });
 
   it('runs migrations in order and rejects saves from the future', () => {
@@ -154,7 +173,7 @@ describe('manual training and prestige', () => {
     expect(N.toNumber(s.tokens)).toBeCloseTo(thr * K.clickSeconds, 9);
   });
 
-  it('prestige resets the run but keeps multiplier, reveals and the next link tier', () => {
+  it('a refresh resets the build but keeps efficiency and reveals, and unlocks the next port speed and accelerator', () => {
     const s = midGameState(8);
     s.tokens = N.of(1e9);
     s.lifetimeTokens = N.of(1e9);
@@ -163,8 +182,12 @@ describe('manual training and prestige', () => {
     expect(canPrestige(s)).toBe(true);
     const p = prestige(s);
     expect(p.prestige.generation).toBe(2);
-    expect(p.prestige.multiplier).toBeGreaterThan(1);
-    expect(p.prestige.maxLinkTier).toBe(s.prestige.maxLinkTier + 1);
+    expect(p.prestige.multiplier).toBe(K.prestige.algoGain);
+    expect(maxLinkTier(2)).toBe(maxLinkTier(1) + 1);
+    expect(UPGRADE_BY_ID.optics.max(p)).toBe(maxLinkTier(2));
+    expect(maxAccel(2)).toBe(1);
+    expect(level(p, 'accel')).toBe(0);
+    expect(p.prestige.history).toEqual([{ gen: 1, time: s.time, caps: 6, loss: lossAt(s.tokens), gainedMult: K.prestige.algoGain }]);
     expect(N.toNumber(p.tokens)).toBe(0);
     expect(level(p, 'gpu')).toBe(1);
     expect(p.fabric.stage).toBe(0);
@@ -174,11 +197,40 @@ describe('manual training and prestige', () => {
     expect(N.toNumber(p.lifetimeTokens)).toBe(1e9);
   });
 
-  it('prestige is refused before the Reasoning capability', () => {
+  it('refresh is refused before the generation\'s gate capability, which moves one further each time', () => {
     const s = midGameState(8);
     s.caps = 5;
     expect(canPrestige(s)).toBe(false);
     expect(prestige(s)).toBe(s);
+    s.caps = 6;
+    s.prestige.generation = 2;
+    expect(canPrestige(s)).toBe(false);
+    s.caps = 7;
+    expect(canPrestige(s)).toBe(true);
+    expect(gateCaps(1)).toBe(6);
+    expect(gateCaps(3)).toBe(8);
+  });
+
+  it('reaching past the gate and co-design capabilities raise the refresh gain', () => {
+    const s = midGameState(8);
+    s.caps = 6;
+    const base = refreshGainFactor(s);
+    s.caps = 7;
+    expect(refreshGainFactor(s)).toBeCloseTo(base * K.prestige.pastGate, 9);
+    s.prestige.generation = 4;
+    s.caps = 9; // gate for gen 4, includes Chip design (×1.25)
+    expect(refreshGainFactor(s)).toBeCloseTo(base * 1.25, 9);
+  });
+
+  it('a new accelerator doubles per-GPU compute and gradient traffic per port', () => {
+    const s = midGameState(8);
+    s.prestige.generation = 3;
+    const a = derive(s);
+    s.levels.accel = 1;
+    const b = derive(s);
+    expect(b.gpuRate).toBeCloseTo(a.gpuRate * K.prestige.computeGain, 9);
+    expect(b.uPort).toBeCloseTo(a.uPort * K.prestige.computeGain, 9);
+    expect(b.batch).toBeCloseTo(a.batch * K.prestige.hbmGain, 9);
   });
 
   it('GPUs need free ports', () => {

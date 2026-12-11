@@ -11,3 +11,4 @@ export * from './state';
 export { step, tick, runOpsAgent, autoscale } from './tick';
 export * from './defs/capabilities';
 export * from './defs/upgrades';
+export * from './defs/generations';

@@ -11,7 +11,7 @@ import { N } from './num';
 import type { GameState } from './state';
 import { initialState } from './state';
 
-export const SAVE_VERSION = 2;
+export const SAVE_VERSION = 3;
 export const SAVE_KEY = 'line-rate-save';
 const EXPORT_PREFIX = 'LR1:';
 
@@ -49,6 +49,26 @@ export const MIGRATIONS: Record<number, Migration> = {
     if (stage === 1) levels.fabricModule = Math.max(0, modules - 2);
     if (stage === 2) levels.spine = Math.max(0, modules - 2);
     return { ...st, fabric: { ...fabric, modules }, levels };
+  },
+  // v2 → v3: each refresh is a switch ASIC (one more optics tier) and brings a
+  // new accelerator to buy in-run; the multiplier became algorithmic
+  // efficiency (training only) compounding ×3 per refresh. Link tiers gained
+  // 50G and 200G, so optics levels move to the same speed. Past generations
+  // get placeholder history entries.
+  2: (st) => {
+    const OLD_SPEEDS = [10, 25, 100, 400, 800, 1600];
+    const NEW_SPEEDS = [10, 25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600];
+    const levels = { ...(st.levels ?? {}) };
+    const optics = Number(levels.optics) || 0;
+    const speed = OLD_SPEEDS[Math.min(optics, OLD_SPEEDS.length - 1)];
+    levels.optics = Math.max(0, NEW_SPEEDS.indexOf(speed));
+    const p = st.prestige ?? {};
+    const gen = Math.max(1, Number(p.generation) || 1);
+    const history = [];
+    for (let g = 1; g < gen; g++) history.push({ gen: g, time: null, caps: null, loss: null, gainedMult: Math.pow(3, g) });
+    const { maxLinkTier: _drop, ...rest } = p;
+    levels.accel = Math.max(0, gen - 2);
+    return { ...st, levels, prestige: { ...rest, generation: gen, multiplier: Math.pow(3, gen - 1), history } };
   },
 };
 

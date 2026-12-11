@@ -16,6 +16,8 @@ import { hash01 } from '../core/rng';
 import { K, level, N, type Derived, type GameState } from '../core';
 import { h, setupCanvas } from './dom';
 import { fmt, pct } from './format';
+import { linkLabel, tierLabel } from '../core';
+import { THEMES, type Theme } from './themes';
 
 interface Box {
   x: number;
@@ -169,6 +171,11 @@ export class FabricView {
   private h = 0;
   /** 0..1 activity from recent manual steps (set by the UI on click). */
   clickPulse = 0;
+  private theme: Theme = THEMES[0];
+
+  setTheme(t: Theme): void {
+    this.theme = t;
+  }
 
   constructor(private canvas: HTMLCanvasElement) {
     this.tip = h('div.fabric-tip.hidden');
@@ -360,10 +367,10 @@ export class FabricView {
       const b = nd.box;
       switch (nd.kind) {
         case 'chassis': {
-          ctx.strokeStyle = '#2a3745';
+          ctx.strokeStyle = this.theme.line2;
           ctx.lineWidth = 1.5;
           roundRect(ctx, b.x, b.y, b.w, b.h, 12);
-          ctx.fillStyle = 'rgba(20,28,37,0.4)';
+          ctx.fillStyle = this.theme.panel;
           ctx.fill();
           ctx.stroke();
           ctx.fillStyle = '#4d5a67';
@@ -373,7 +380,7 @@ export class FabricView {
           break;
         }
         case 'slot': {
-          ctx.strokeStyle = '#1c2631';
+          ctx.strokeStyle = this.theme.line;
           ctx.setLineDash([3, 3]);
           roundRect(ctx, b.x, b.y, b.w, b.h, 4);
           ctx.stroke();
@@ -423,12 +430,13 @@ export class FabricView {
         default: {
           const sw = nd.kind === 'lc' || nd.kind === 'leaf' || nd.kind === 'tor';
           const grad = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
-          grad.addColorStop(0, nd.lit || !sw ? '#1d2a37' : '#141b23');
-          grad.addColorStop(1, nd.lit || !sw ? '#131c26' : '#0f151c');
+          const th = this.theme;
+          grad.addColorStop(0, nd.lit || !sw ? th.line : th.panel);
+          grad.addColorStop(1, nd.lit || !sw ? th.panel2 : th.bg);
           ctx.fillStyle = grad;
           roundRect(ctx, b.x, b.y, b.w, b.h, nd.kind === 'tor' ? 8 : 4);
           ctx.fill();
-          ctx.strokeStyle = nd.kind === 'spine' || nd.kind === 'fm' ? '#33506a' : nd.lit ? '#2f4256' : '#1f2a35';
+          ctx.strokeStyle = nd.kind === 'spine' || nd.kind === 'fm' ? th.accentDim : nd.lit ? th.line2 : th.line;
           ctx.lineWidth = 1;
           ctx.stroke();
           if (sw) this.drawLeds(ctx, nd, d, s);
@@ -443,7 +451,7 @@ export class FabricView {
             // Activity bar: average load on this module's lit links.
             const mine = sc.lit.map((i) => sc.links[i]).filter((l) => l.other === sc.nodes.indexOf(nd));
             const avg = mine.length ? mine.reduce((a, l) => a + l.shown, 0) / mine.length : 0;
-            ctx.fillStyle = '#0c1117';
+            ctx.fillStyle = this.theme.well;
             ctx.fillRect(b.x + 3, b.y + b.h - 4, b.w - 6, 2);
             ctx.fillStyle = utilColor(avg, 0.9);
             ctx.fillRect(b.x + 3, b.y + b.h - 4, (b.w - 6) * Math.min(1, avg), 2);
@@ -666,7 +674,7 @@ export class FabricView {
       const b = t.box;
       const big = b.w >= 18;
       const r = big ? 4 : 1;
-      ctx.fillStyle = '#121a22';
+      ctx.fillStyle = this.theme.panel2;
       roundRect(ctx, b.x, b.y, b.w, b.h, r);
       ctx.fill();
       if (t.role === 'train') {
@@ -699,7 +707,7 @@ export class FabricView {
         ctx.fill();
       }
       if (big) {
-        ctx.strokeStyle = t.role === 'train' ? '#2c3e50' : SERVE;
+        ctx.strokeStyle = t.role === 'train' ? this.theme.line2 : SERVE;
         ctx.lineWidth = 1;
         roundRect(ctx, b.x, b.y, b.w, b.h, r);
         ctx.stroke();
@@ -819,7 +827,8 @@ export class FabricView {
     ctx.textAlign = 'left';
     ctx.fillStyle = '#8a98a6';
     const stageName = ['TOP-OF-RACK SWITCH', 'CHASSIS SWITCH', 'LEAF-SPINE FABRIC'][s.fabric.stage];
-    ctx.fillText(`${stageName} · ${K.linkSpeeds[level(s, 'optics')]}G links`, 12, 16);
+    ctx.fillStyle = this.theme.accent;
+    ctx.fillText(`${stageName} · ${tierLabel(level(s, 'optics'))} links`, 12, 16);
     ctx.fillStyle = '#56636f';
     ctx.font = `10px ${MONO}`;
     ctx.fillText(sc.note, 12, 30);
@@ -921,7 +930,7 @@ export class FabricView {
 
   /** Title, then [key, value] rows or plain note lines. */
   private describe(s: GameState, d: Derived, sc: Scene, hit: Hit): [string, ...(string | [string, string])[]] | null {
-    const speed = `${d.linkSpeed}G`;
+    const speed = linkLabel(d.linkSpeed);
     const swName = s.fabric.stage === 1 ? 'Line card' : 'Leaf';
     const modName = s.fabric.stage === 1 ? 'fabric module' : 'spine';
     const perLink = K.fabric[s.fabric.stage].linksPerSwitch;

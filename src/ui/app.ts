@@ -15,8 +15,19 @@ import {
   optimalUtilization,
   prestige,
   prestigeGain,
-  PRESTIGE_CAP_INDEX,
   rebalance,
+  accelName,
+  gateCaps,
+  gateCapability,
+  generationMotto,
+  generationName,
+  generationSummary,
+  maxAccel,
+  maxLinkTier,
+  refreshGainFactor,
+  refreshHardwareGain,
+  startLinkTier,
+  tierLabel,
   SAVE_KEY,
   serialize,
   autoscalerActive,
@@ -35,8 +46,9 @@ import {
 import { h, reveal, setHidden, setText } from './dom';
 import { FabricView, utilColor } from './fabricCanvas';
 import { duration, fmt, money, pct } from './format';
-import { drawLossChart } from './lossChart';
+import { drawLossChart, setChartTheme } from './lossChart';
 import { Shop } from './shop';
+import { alpha, applyTheme, themeFor } from './themes';
 
 /** Oversubscription as "2:1". */
 function ratio(r: number): string {
@@ -55,6 +67,9 @@ export class App {
   private lastUi = 0;
   private lastSave = Date.now();
   private clickPulse = 0;
+  private genPopOpen = false;
+  private genPopAt = 0;
+  private themeGen = -1;
   private fabric!: FabricView;
   private shop!: Shop;
   private el: Record<string, HTMLElement> = {};
@@ -186,8 +201,10 @@ export class App {
       switch (e.type) {
         case 'capability': {
           const c = CAPABILITIES[e.index];
-          this.toast('cap', `Capability unlocked: ${c.name}`, c.blurb, c.reveals, 7000);
-          this.log('good', `Loss ≤ ${c.threshold}: ${c.name}. ${c.reveals}`);
+          const g = this.s.prestige.generation;
+          const gate = e.index + 1 === gateCaps(g) ? ` Next switch ASIC (${generationName(g + 1)}) can tape out.` : '';
+          this.toast('cap', `Capability unlocked: ${c.name}`, c.blurb, c.reveals + gate, 7000);
+          this.log('good', `Loss ≤ ${c.threshold}: ${c.name}. ${c.reveals}${gate}`);
           break;
         }
         case 'stage': {
@@ -221,7 +238,7 @@ export class App {
           break;
         }
         case 'prestige':
-          this.log('good', `Generation ${e.generation} begins. Multiplier ×${e.multiplier.toFixed(2)}.`);
+          this.log('good', `Generation ${e.generation} · ${generationName(e.generation)} begins. Algorithmic efficiency ×${fmt(e.multiplier)}.`);
           break;
         default:
           break;
@@ -267,12 +284,28 @@ export class App {
       E[key] = v;
       return h('div.stat', {}, h('span.k', {}, label), v);
     };
-    E.gen = h('span.gen');
+    E.gen = h('button.gen', { type: 'button', 'aria-haspopup': 'dialog', title: '' });
+    E.genPop = h('div.gen-pop.hidden', { role: 'dialog' });
+    const openPop = () => {
+      this.genPopOpen = true;
+      this.renderGenPop();
+      E.genPop.classList.remove('hidden');
+    };
+    const closePop = () => {
+      this.genPopOpen = false;
+      E.genPop.classList.add('hidden');
+    };
+    E.gen.addEventListener('mouseenter', openPop);
+    E.gen.addEventListener('focus', openPop);
+    E.gen.addEventListener('click', () => (this.genPopOpen ? closePop() : openPop()));
+    E.gen.addEventListener('blur', closePop);
+    const brand = h('div.brand', {}, h('h1', {}, 'LINE RATE'), E.gen, E.genPop);
+    brand.addEventListener('mouseleave', closePop);
     E.saveInd = h('span.save-ind');
     const header = h(
       'header.top',
       {},
-      h('div.brand', {}, h('h1', {}, 'LINE RATE'), E.gen),
+      brand,
       h(
         'div.stats',
         {},
@@ -283,7 +316,7 @@ export class App {
         stat('thr', 'Throughput'),
         stat('util', 'GPU utilization'),
       ),
-      (E.prestigeCta = h('button.btn.primary.hidden', { onclick: () => this.confirmPrestige(), title: 'Prestige: tape out the next ASIC generation' })),
+      (E.prestigeCta = h('button.btn.primary.hidden', { onclick: () => this.confirmPrestige(), title: 'Refresh: tape out the next switch ASIC' })),
       E.saveInd,
       h('button.icon-btn', { onclick: () => this.showSettings(), title: 'Save, export, import' }, '⚙ Save'),
     );
@@ -412,7 +445,16 @@ export class App {
     const E = this.el;
     const sched = level(s, 'scheduler') > 0;
 
-    setText(E.gen, `Gen ${s.prestige.generation}${s.prestige.multiplier > 1 ? ` · ×${s.prestige.multiplier.toFixed(2)}` : ''}`);
+    const gen = s.prestige.generation;
+    setText(E.gen, `Gen ${gen} · ${generationName(gen)}`);
+    if (this.themeGen !== gen) {
+      this.themeGen = gen;
+      const th = themeFor(gen);
+      applyTheme(th);
+      this.fabric.setTheme(th);
+      setChartTheme(th);
+    }
+    if (this.genPopOpen && now - this.genPopAt > 500) this.renderGenPop();
     setText(E.tokens, fmt(s.tokens));
     setText(E.loss, d.loss.toFixed(3));
     setText(E.money, money(s.money));
@@ -516,17 +558,26 @@ export class App {
   private updateCaps(s: GameState, d: Derived): void {
     const E = this.el;
     const items: HTMLElement[] = [];
+    const gate = gateCaps(s.prestige.generation) - 1;
     CAPABILITIES.forEach((c, i) => {
       const done = i < s.caps;
       const next = i === s.caps;
-      if (i > s.caps + 1) return;
+      // Show what's done, the next one, and the one this generation must reach.
+      if (i > s.caps + 1 && i !== gate) return;
+      if (i === gate && i > s.caps + 2) items.push(h('li.gap', {}, '⋯'));
       const known = done || next || i === 0 || s.revealed[`cap:${c.id}`];
       const name = known ? c.name : '???';
       items.push(
-        h(`li${done ? '.done' : next ? '.next' : ''}` as 'li', { title: done ? c.reveals : '' }, h('span.mark'), name, h('span.thr', {}, `L ≤ ${c.threshold}`)),
+        h(
+          `li${done ? '.done' : next ? '.next' : ''}` as 'li',
+          { title: done ? c.reveals : i === gate ? 'Reach this to tape out the next switch ASIC' : '' },
+          h('span.mark'),
+          h('span', {}, name, i === gate ? h('span.gate', {}, 'refresh') : null),
+          h('span.thr', {}, `L ≤ ${c.threshold}`),
+        ),
       );
     });
-    const sig = `${s.caps}`;
+    const sig = `${s.caps}|${s.prestige.generation}`;
     if (E.caps.dataset.sig !== sig) {
       E.caps.replaceChildren(...items);
       E.caps.dataset.sig = sig;
@@ -558,7 +609,7 @@ export class App {
     const stage = s.fabric.stage;
     setText(
       E.fabricAside,
-      `${K.linkSpeeds[level(s, 'optics')]}G · ${['ToR', 'chassis', 'leaf-spine'][stage]}` +
+      `${tierLabel(level(s, 'optics'))} · ${['ToR', 'chassis', 'leaf-spine'][stage]}` +
         (stage > 0 ? ` · ${ratio(d.oversub)} oversubscribed` : ''),
     );
     const m = (key: string, text: string, frac: number, color: string) => {
@@ -635,36 +686,103 @@ export class App {
 
   private updatePrestige(s: GameState): void {
     const E = this.el;
+    const g = s.prestige.generation;
     const ready = canPrestige(s);
+    const nextName = generationName(g + 1);
     reveal(E.prestigeCta, ready);
-    if (ready) setText(E.prestigeCta, `Tape out next ASIC · ×${prestigeGain(s).toFixed(2)}`);
-    const show = s.caps >= PRESTIGE_CAP_INDEX - 1 || s.prestige.generation > 1;
+    if (ready) setText(E.prestigeCta, `Tape out ${nextName} · ×${fmt(prestigeGain(s))}`);
+    const gate = gateCapability(g);
+    const show = s.caps >= gateCaps(g) - 1 || g > 1;
     reveal(E.prestigeCard, show);
     if (!show) return;
-    const can = canPrestige(s);
+    const d = this.d;
     const gain = prestigeGain(s);
-    const nextTier = Math.min(K.linkSpeeds.length - 1, s.prestige.maxLinkTier + 1);
-    const sig = `${can}|${gain.toFixed(2)}|${s.prestige.generation}`;
+    const hw = d.nTrain > 0 ? refreshHardwareGain(s) : 1;
+    const waiting = 1 - d.util;
+    const accelLeft = level(s, 'accel') < maxAccel(g);
+    const sig = `${ready}|${fmt(gain)}|${g}|${Math.round(waiting * 20)}|${hw.toFixed(1)}|${accelLeft}`;
     if (E.prestigeCard.dataset.sig === sig) return;
     E.prestigeCard.dataset.sig = sig;
+    // The case for the refresh: is the network what holds this build back?
+    let why: HTMLElement;
+    if (d.nTrain <= 0) why = h('div.why', {}, 'No GPUs training right now.');
+    else if (d.bottleneck !== 'compute' && waiting > 0.05 && level(s, 'optics') < maxLinkTier(g))
+      why = h(
+        'div.why.net',
+        {},
+        `Network-bound: training GPUs wait ${pct(waiting)} of each step. ${tierLabel(level(s, 'optics') + 1)} optics are still available on this switch.`,
+      );
+    else if (d.bottleneck !== 'compute' && waiting > 0.05)
+      why = h(
+        'div.why.net',
+        {},
+        `Network-bound: training GPUs wait ${pct(waiting)} of each step. Re-cabled at ${tierLabel(maxLinkTier(g + 1))}, this build would train ×${hw.toFixed(2)} faster.`,
+      );
+    else if (accelLeft)
+      why = h('div.why', {}, `The network has headroom. Buy the ${accelName(maxAccel(g))}s first: they will fill it.`);
+    else why = h('div.why', {}, `The network keeps up with these GPUs (${pct(d.u)} on the hottest link).`);
     E.prestigeCard.replaceChildren(
-      h('h2', {}, 'Next ASIC generation', h('span.aside', {}, `Gen ${s.prestige.generation} → ${s.prestige.generation + 1}`)),
-      can
-        ? h('div.big', {}, `×${s.prestige.multiplier.toFixed(2)} → ×${gain.toFixed(2)}`)
-        : h('div.hint', {}, `Reach ${CAPABILITIES[PRESTIGE_CAP_INDEX - 1].name} (L ≤ ${CAPABILITIES[PRESTIGE_CAP_INDEX - 1].threshold}) to tape out a new switch ASIC.`),
+      h('h2', {}, 'Next switch ASIC', h('span.aside', {}, `Gen ${g} → ${g + 1}`)),
+      h('div', {}, h('span.next-name', {}, `${nextName}`), ` · ${generationSummary(g + 1)}`),
+      why,
+      ready
+        ? h('div.big', {}, `×${fmt(s.prestige.multiplier)} → ×${fmt(gain)}`)
+        : h('div.hint', {}, `Reach ${gate.name} (L ≤ ${gate.threshold}) to tape out ${nextName}.`),
       h(
         'ul',
         {},
-        h('li', {}, 'Multiplier on all training and serving, from log₁₀(lifetime tokens)'),
-        h('li', {}, `Unlocks ${K.linkSpeeds[nextTier]}G optics`),
-        h('li', {}, 'Keeps: multiplier, scheduler firmware, everything you discovered'),
+        h(
+          'li',
+          {},
+          `Algorithmic efficiency ×${fmt(refreshGainFactor(s))} this refresh (×${K.prestige.algoGain}, ×${K.prestige.pastGate} per capability past ${gate.name}` +
+            `${CAPABILITIES.slice(0, s.caps).some((c) => c.refreshBonus) ? ', plus capability bonuses' : ''}). It speeds training only.`,
+        ),
+        h('li', {}, `Builds start at ${tierLabel(startLinkTier(g + 1))} with ${accelName(maxAccel(g))}s; the next refresh needs ${gateCapability(g + 1).name}.`),
+        h('li', {}, 'Keeps: algorithmic efficiency, scheduler firmware, everything you discovered'),
         h('li', {}, 'Resets: GPUs, fabric, money, tokens, upgrades, capabilities'),
       ),
+      h('button.btn.primary', { disabled: !ready, onclick: () => this.confirmPrestige() }, ready ? `Tape out ${nextName}` : 'Locked'),
+    );
+  }
+
+  /** The generation popover: this generation in detail, then the ones before it. */
+  private renderGenPop(): void {
+    const s = this.s;
+    const E = this.el;
+    this.genPopAt = performance.now();
+    const g = s.prestige.generation;
+    const gate = gateCapability(g);
+    const th = themeFor(g);
+    const row = (k: string, v: string) => [h('span.k', {}, k), h('span.v', {}, v)];
+    const past = s.prestige.history.map((r) => {
+      const t = themeFor(r.gen);
+      const stats =
+        r.time === null
+          ? 'Played before generation records were kept.'
+          : `${duration(r.time)} · reached ${r.caps ? CAPABILITIES[r.caps - 1].name : 'nothing'} · loss ${r.loss?.toFixed(2)} · left with ×${fmt(r.gainedMult ?? 1)} efficiency`;
+      return h(
+        'li',
+        {},
+        h('span.sw', { style: `background:${t.accent};box-shadow:0 0 0 2px ${alpha(t.accent, 0.25)}` }),
+        h('span.nm', {}, `Gen ${r.gen} · ${generationName(r.gen)}`),
+        h('span.d', {}, generationSummary(r.gen)),
+        h('span.st', {}, stats),
+      );
+    });
+    E.genPop.replaceChildren(
+      h('h3', { style: `color:${th.accent}` }, `Generation ${g} · ${generationName(g)}`),
+      h('div.motto', {}, generationMotto(g)),
       h(
-        'button.btn.primary',
-        { disabled: !can, onclick: () => this.confirmPrestige() },
-        can ? 'Tape out next ASIC' : 'Locked',
+        'div.rows',
+        {},
+        ...row('Switch ASIC', `ports up to ${tierLabel(maxLinkTier(g))}`),
+        ...row('Accelerator', `${accelName(level(s, 'accel'))}${level(s, 'accel') < maxAccel(g) ? ` → ${accelName(maxAccel(g))} available` : ''}`),
+        ...row('Algorithmic eff.', `×${fmt(s.prestige.multiplier)}`),
+        ...row('Refresh at', `${gate.name} (L ≤ ${gate.threshold})${s.caps >= gateCaps(g) ? ' ✓' : ''}`),
+        ...row('This build', `${duration(s.time)} · loss ${this.d.loss.toFixed(2)} · ${s.caps} capabilities`),
       ),
+      past.length ? h('h4', {}, 'Previous generations') : h('div.motto', {}, 'Your first build. Earlier generations will be listed here.'),
+      past.length ? h('ol', {}, ...past) : '',
     );
   }
 
@@ -683,9 +801,16 @@ export class App {
 
   private confirmPrestige(): void {
     const gain = prestigeGain(this.s);
+    const next = this.s.prestige.generation + 1;
     const m = this.modal(
-      'Tape out the next ASIC?',
-      h('p', {}, `Your cluster resets. You keep a ×${gain.toFixed(2)} multiplier on everything you train and serve, and ${K.linkSpeeds[Math.min(K.linkSpeeds.length - 1, this.s.prestige.maxLinkTier + 1)]}G optics become available.`),
+      `Tape out ${generationName(next)}?`,
+      h('p', {}, generationSummary(next)),
+      h(
+        'p',
+        {},
+        `Your build resets: GPUs, fabric, money and the model. You keep ×${fmt(gain)} algorithmic efficiency (every trained token counts ×${fmt(gain)}), the scheduler and everything you discovered. ` +
+          `To refresh again you'll need ${gateCapability(next).name}.`,
+      ),
       h(
         'div.row',
         {},
@@ -698,7 +823,8 @@ export class App {
               this.handleEvents(evs);
               this.save();
               m.close();
-              this.toast('cap', `Generation ${this.s.prestige.generation}`, `×${this.s.prestige.multiplier.toFixed(2)} on all training and serving. The scheduler ships in firmware now.`, '', 6000);
+              const g = this.s.prestige.generation;
+              this.toast('cap', `Generation ${g} · ${generationName(g)}`, generationMotto(g), generationSummary(g), 7000);
             },
           },
           'Tape out',

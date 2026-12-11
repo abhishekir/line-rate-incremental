@@ -39,12 +39,6 @@ export function deliveredFraction(u: number, knee: number, k: number): number {
   return Math.min(u, 1) * congestionFactor(u, knee, k);
 }
 
-/** Permanent multiplier from lifetime tokens: 1 + a * max(0, log10(T) - b). */
-export function prestigeMultiplier(lifetimeTokens: Num, bonus = 1): number {
-  const lg = N.toNumber(lifetimeTokens) > 0 ? N.log10(lifetimeTokens) : 0;
-  return 1 + K.prestige.a * bonus * Math.max(0, lg - K.prestige.b);
-}
-
 /** Geometric cost: base * growth^n. */
 export function geoCost(base: number, growth: number, n: number): Num {
   return N.mul(N.of(base), Math.pow(growth, n));
