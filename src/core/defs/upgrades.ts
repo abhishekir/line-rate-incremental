@@ -33,8 +33,11 @@ export interface UpgradeDef {
 export const FX = {
   precision: [1, 2, 4], // BF16, FP8
   kernels: [1, 1.6, 2.4], // fused kernels, graph compiler
-  comm: [1, 1.5, 3], // gradient bucketing, gradient compression (tokens per Gbps)
-  serving: [1, 1.5, 2.25, 3.4], // continuous batching, KV paging, speculative decoding
+  comm: [1, 1.5, 2.25], // gradient bucketing, gradient compression (tokens per Gbps)
+  // Serving: multipliers on decode batch size (KV-cache sequences per GPU).
+  batching: [1, 1.6], // continuous batching
+  kvcache: [1, 2.5, 5, 7.5], // PagedAttention, FP8 KV cache, prefix caching
+  hbm: [1, 1.76], // high-memory refresh (80 → 141 GB per GPU)
 };
 
 interface TierSpec {
@@ -96,6 +99,31 @@ function repeat(
 }
 
 const stageIs = (st: number) => (s: GameState) => s.fabric.stage === st;
+
+/** GPU ports plus the uplinks of line cards / leaves that have GPUs. */
+export function fabricLinks(s: GameState): number {
+  const gpus = level(s, 'gpu');
+  const st = s.fabric.stage;
+  if (st === 0) return gpus;
+  const f = K.fabric[st];
+  return gpus + Math.ceil(gpus / f.portsPerSwitch) * s.fabric.modules * f.linksPerSwitch;
+}
+
+function ratio(ports: number, up: number): string {
+  if (up <= 0) return '∞';
+  const r = ports / up;
+  return r >= 1 ? `${+r.toFixed(r < 10 ? 2 : 1)}:1` : `1:${+(1 / r).toFixed(2)}`;
+}
+
+function moduleDesc(s: GameState, st: 1 | 2): string {
+  const f = K.fabric[st];
+  const m = s.fabric.modules;
+  const who = st === 1 ? 'line card' : 'leaf';
+  return (
+    `${f.linksPerSwitch} more links to every ${who}. Oversubscription ` +
+    `${ratio(f.portsPerSwitch, m * f.linksPerSwitch)} → ${ratio(f.portsPerSwitch, (m + 1) * f.linksPerSwitch)} (ECMP-hashed).`
+  );
+}
 
 function portStageMax(st: 0 | 1 | 2) {
   const p = K.ports[st];
@@ -180,19 +208,19 @@ export const UPGRADES: UpgradeDef[] = [
     'fabricModule',
     'fabric',
     'Fabric module',
-    () => `+${K.uplinks[1].per} backplane links between line cards (ECMP-hashed).`,
+    (s) => moduleDesc(s, 1),
     1500,
-    1.5,
-    { unlocked: stageIs(1), max: () => 24 },
+    1.6,
+    { unlocked: stageIs(1), max: () => K.fabric[1].maxModules - K.fabric[1].startModules },
   ),
   repeat(
     'spine',
     'fabric',
     'Spine switch',
-    () => `+${K.uplinks[2].per} leaf→spine uplinks (ECMP-hashed).`,
+    (s) => moduleDesc(s, 2),
     1.5e4,
-    2.3,
-    { unlocked: stageIs(2), max: () => 160 },
+    2.1,
+    { unlocked: stageIs(2), max: () => K.fabric[2].maxModules - K.fabric[2].startModules },
   ),
   tier(
     'topology',
@@ -200,8 +228,8 @@ export const UPGRADES: UpgradeDef[] = [
     {
       names: ['Chassis switch', 'Leaf-spine fabric'],
       descs: [
-        `Modular chassis: line cards for ports, fabric modules between them. Up to ${K.ports[1].max} ports.`,
-        `Explode the chassis into leaf and spine switches. Up to ${K.ports[2].max} ports.`,
+        `Modular chassis: line cards for GPU ports, fabric modules wired to every line card. Up to ${K.ports[1].max} ports.`,
+        `Explode the chassis into leaf and spine switches; each fabric module becomes a spine. Up to ${K.ports[2].max} ports.`,
       ],
       costs: [1200, 5e5],
     },
@@ -211,13 +239,15 @@ export const UPGRADES: UpgradeDef[] = [
     {
       onBuy: (s) => {
         const st = (s.fabric.stage + 1) as 1 | 2;
+        const f = K.fabric[st];
         s.fabric.stage = st;
         s.fabric.ports = Math.max(s.fabric.ports, K.ports[st].start);
-        s.fabric.uplinks = s.fabric.uplinks + K.uplinks[st].start;
-        if (st === 2) {
-          // Fabric modules become spine uplinks one-for-one; nothing is lost.
-          s.fabric.skew = 0;
-        }
+        // Fabric modules become spines one-for-one: a leaf's 32 ports over
+        // 4 links per spine keeps the line cards' 16 ports over 2 per module.
+        const modules = Math.min(f.maxModules, Math.max(f.startModules, s.fabric.modules));
+        s.fabric.modules = modules;
+        s.levels[st === 1 ? 'fabricModule' : 'spine'] = modules - f.startModules;
+        s.fabric.skew = 0;
       },
     },
   ),
@@ -227,9 +257,9 @@ export const UPGRADES: UpgradeDef[] = [
     kind: 'tier',
     name: (s) => `${K.linkSpeeds[level(s, 'optics') + 1]}G optics`,
     desc: (s) =>
-      `All links ${K.linkSpeeds[level(s, 'optics')]}G → ${K.linkSpeeds[level(s, 'optics') + 1]}G.`,
+      `Re-cable all ${Math.max(8, fabricLinks(s))} links: ${K.linkSpeeds[level(s, 'optics')]}G → ${K.linkSpeeds[level(s, 'optics') + 1]}G. Priced per link.`,
     max: (s) => s.prestige.maxLinkTier,
-    cost: (s) => N.of([400, 2.5e7, 1e9, 3e12, 3e15][level(s, 'optics')] ?? Infinity),
+    cost: (s) => N.of((K.opticsPerLink[level(s, 'optics')] ?? Infinity) * Math.max(8, fabricLinks(s))),
     unlocked: (s) => level(s, 'gpu') >= 2 || level(s, 'optics') > 0,
     hideWhenMaxed: true,
   },
@@ -242,7 +272,7 @@ export const UPGRADES: UpgradeDef[] = [
       names: ['Gradient bucketing', 'Gradient compression'],
       descs: [
         'Overlap all-reduce with backward pass: ×1.5 tokens per Gbps.',
-        'Compress gradients: ×2 tokens per Gbps.',
+        'Compress gradients: ×1.5 tokens per Gbps.',
       ],
       costs: [900, 5e6],
     },
@@ -285,14 +315,50 @@ export const UPGRADES: UpgradeDef[] = [
 
   // ---------------- Serving ----------------
   tier(
-    'serving',
+    'batching',
     'serving',
     {
-      names: ['Continuous batching', 'KV-cache paging', 'Speculative decoding'],
-      descs: ['×1.5 serving revenue.', '×1.5 serving revenue.', '×1.5 serving revenue.'],
+      names: ['Continuous batching'],
+      descs: ['Refill the decode batch every step instead of waiting for the longest reply: batch ×1.6.'],
+      costs: [2500],
+    },
+    (s) => s.caps >= 2,
+  ),
+  tier(
+    'kvcache',
+    'serving',
+    {
+      names: ['PagedAttention', 'FP8 KV cache', 'Prefix caching'],
+      descs: [
+        'Page the KV cache like virtual memory: no fragmentation, batch ×2.5.',
+        'Keys and values in 8 bits: twice the sequences fit in HBM.',
+        'Share the KV cache of common system prompts: batch ×1.5.',
+      ],
       costs: [8e4, 4e6, 6e7],
     },
     (s) => s.caps >= 3,
+  ),
+  tier(
+    'hbm',
+    'serving',
+    {
+      names: ['High-memory GPU refresh'],
+      descs: ['Same compute, 141 GB of HBM instead of 80: serving batch ×1.76. Training barely notices.'],
+      costs: [1.5e7],
+    },
+    (s) => s.caps >= 4,
+  ),
+  tier(
+    'disagg',
+    'serving',
+    {
+      names: ['Disaggregated prefill/decode'],
+      descs: [
+        `Prompts and replies on separate GPUs: serving ×${K.serving.disagg.gain}. The KV cache now crosses the backend fabric, competing with training.`,
+      ],
+      costs: [3e7],
+    },
+    (s) => s.caps >= 5,
   ),
 
   // ---------------- Automation ----------------
@@ -305,6 +371,16 @@ export const UPGRADES: UpgradeDef[] = [
       costs: [100],
     },
     () => true,
+  ),
+  tier(
+    'autoscaler',
+    'automation',
+    {
+      names: ['Autoscaler'],
+      descs: ['Moves GPUs between training and serving to track demand, launch spikes included.'],
+      costs: [1.5e5],
+    },
+    (s) => s.caps >= 3,
   ),
   tier(
     'autoRebalance',
@@ -347,6 +423,6 @@ export const PURCHASE_EFFECTS: Record<string, (s: GameState) => void> = {
   portLicense: (s) => (s.fabric.ports += K.ports[0].per),
   lineCard: (s) => (s.fabric.ports += K.ports[1].per),
   leaf: (s) => (s.fabric.ports += K.ports[2].per),
-  fabricModule: (s) => (s.fabric.uplinks += K.uplinks[1].per),
-  spine: (s) => (s.fabric.uplinks += K.uplinks[2].per),
+  fabricModule: (s) => (s.fabric.modules += 1),
+  spine: (s) => (s.fabric.modules += 1),
 };

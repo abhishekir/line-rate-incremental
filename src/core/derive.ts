@@ -23,27 +23,70 @@ export interface Derived {
   imbalance: number;
   knee: number;
   congestionK: number;
+
+  // ---- Fabric structure (stage ≥ 1) ----
+  /** GPU ports per line card / leaf (stage 0: the whole ToR). */
+  portsPerSwitch: number;
+  /** Line cards / leaves with at least one GPU. Only these carry traffic. */
+  litSwitches: number;
+  /** Uplinks from each line card / leaf: modules × links per module. */
+  uplinksPerSwitch: number;
+  /** portsPerSwitch / uplinksPerSwitch (0 when non-blocking ToR). */
+  oversub: number;
+  /** Offered fabric load per GPU (training gradients + KV transfers), tokens/s-equivalent. */
+  fabricLoadPerGpu: number;
+  /** Offered uplink load of the fullest line card / leaf, tokens/s-equivalent. */
+  hotSwitchLoad: number;
+  /** Raw uplink bandwidth of one line card / leaf, tokens/s-equivalent. */
+  switchUplinkCap: number;
+
   /** Training demand (tokens/s if never network-bound). */
   demand: number;
-  /** Aggregate deliverable bandwidth at the bottleneck, in tokens/s. */
+  /** Deliverable training bandwidth at the bottleneck: demand / u. */
   capacity: number;
   bottleneck: Bottleneck;
-  /** Offered utilization of the hottest bottleneck link. */
+  /** Utilization of the busiest GPU port. */
+  uPort: number;
+  /** Utilization of the hottest uplink (incl. ECMP imbalance). */
+  uFabric: number;
+  /** Offered utilization of the hottest bottleneck link: max(uPort, uFabric). */
   u: number;
   /** Offered utilization after admission control. */
   uRun: number;
   uOpt: number;
   phi: number;
+  /** Fraction of offered network traffic delivered (1 when compute-bound). */
+  delivered: number;
   /** Fraction of training GPU compute actually used. */
   util: number;
   /** Training tokens/s while training runs. */
   throughput: Num;
   /** Tokens/s actually being trained (0 without scheduler). */
   trainingRate: Num;
+
+  // ---- Serving ----
+  servingUnlocked: boolean;
+  /** Decode batch per serving GPU, capped by KV-cache memory. */
+  batch: number;
+  /** batch / (batch + batchHalf): decode is memory-bound at small batch. */
+  servingEff: number;
+  disagg: boolean;
+  /** Tokens/s one serving GPU can produce (incl. generation multiplier). */
+  servePerGpu: number;
+  /** Tokens/s all serving GPUs could produce. */
+  servingCapacity: Num;
+  /** Tokens/s users want right now. */
+  servingDemand: Num;
+  /** Tokens/s actually served: min(capacity, demand). */
+  servingRate: Num;
+  /** Share of serving capacity with no requests (0..1). */
+  servingIdle: number;
+  /** Share of demand turned away (0..1). */
+  servingUnmet: number;
+  /** Serving share that would exactly meet demand. */
+  shareNeeded: number;
   pricePerToken: Num;
   income: Num;
-  servingRate: Num;
-  servingUnlocked: boolean;
 }
 
 export function computeMult(s: GameState): number {
@@ -54,6 +97,22 @@ export function capIncomeMult(caps: number): number {
   let m = 1;
   for (let i = 0; i < caps && i < CAPABILITIES.length; i++) m *= CAPABILITIES[i].incomeMult;
   return m;
+}
+
+export function capDemandMult(caps: number): number {
+  let m = 1;
+  for (let i = 0; i < caps && i < CAPABILITIES.length; i++) m *= CAPABILITIES[i].demandMult;
+  return m;
+}
+
+/** Decode batch per serving GPU: KV-cache sequences that fit in HBM. */
+export function servingBatch(s: GameState): number {
+  return (
+    K.serving.kvSlots *
+    FX.batching[level(s, 'batching')] *
+    FX.kvcache[level(s, 'kvcache')] *
+    FX.hbm[level(s, 'hbm')]
+  );
 }
 
 export function derive(s: GameState): Derived {
@@ -70,48 +129,84 @@ export function derive(s: GameState): Derived {
   const linkCap = linkSpeed * K.tokensPerGbps * FX.comm[level(s, 'comm')];
 
   const stage = s.fabric.stage;
-  const hashTier = level(s, 'hashing');
   let imbalance = 0;
   if (stage >= 1) {
-    imbalance = K.hashImbalance[hashTier] * (1 + s.fabric.skew);
+    imbalance = K.hashImbalance[level(s, 'hashing')] * (1 + s.fabric.skew);
     if (s.elephant) imbalance += s.elephant.strength;
   }
   const knee = K.congestionKnee[level(s, 'buffers')];
   const ck = K.congestionK[level(s, 'ecn')];
 
-  const demand = nTrain * gpuRate;
-  const portCap = nTrain * linkCap;
-  const fabricCap = stage === 0 ? Infinity : (s.fabric.uplinks * linkCap) / (1 + imbalance);
-  let capacity: number;
-  let bottleneck: Bottleneck;
-  if (fabricCap < portCap) {
-    capacity = fabricCap;
-    bottleneck = 'fabric';
-  } else {
-    capacity = portCap;
-    bottleneck = 'ports';
-  }
+  // ---- Serving GPU rate (memory-bound decode) ----
+  const batch = servingUnlocked ? servingBatch(s) : 0;
+  const servingEff = batch / (batch + K.serving.batchHalf);
+  const disagg = level(s, 'disagg') > 0;
+  const decodePerGpu = gpuRate * servingEff * (disagg ? K.serving.disagg.gain : 1);
+  const kvLoadPerServer = disagg ? decodePerGpu * K.serving.disagg.kvTraffic : 0;
 
-  const u = capacity > 0 ? demand / capacity : 0;
+  // ---- Network ----
+  // Every GPU port runs at its own load; uplinks of a line card / leaf carry
+  // the traffic of the GPUs on it. GPUs fill switches in order, and the split
+  // applies on each, so the fullest switch is the hottest. Empty switches'
+  // uplinks are dark: they add nothing.
+  const fab = K.fabric[stage];
+  const fabricLoadPerGpu = (1 - share) * gpuRate + share * kvLoadPerServer;
+  const uPort = Math.max(nTrain > 0 ? gpuRate : 0, nServe > 0 ? kvLoadPerServer : 0) / linkCap;
+  let uFabric = 0;
+  let uplinksPerSwitch = 0;
+  let oversub = 0;
+  let hotSwitchLoad = 0;
+  let switchUplinkCap = 0;
+  let litSwitches = 1;
+  if (stage >= 1) {
+    uplinksPerSwitch = s.fabric.modules * fab.linksPerSwitch;
+    oversub = uplinksPerSwitch > 0 ? fab.portsPerSwitch / uplinksPerSwitch : Infinity;
+    litSwitches = Math.ceil(gpus / fab.portsPerSwitch);
+    hotSwitchLoad = Math.min(gpus, fab.portsPerSwitch) * fabricLoadPerGpu;
+    switchUplinkCap = uplinksPerSwitch * linkCap;
+    const effCap = switchUplinkCap / (1 + imbalance);
+    uFabric = hotSwitchLoad <= 0 ? 0 : effCap > 0 ? hotSwitchLoad / effCap : Infinity;
+  }
+  const u = Math.max(uPort, uFabric);
+  let bottleneck: Bottleneck = uFabric > uPort ? 'fabric' : 'ports';
+  if (u < knee) bottleneck = 'compute';
+
   const uOpt = optimalUtilization(knee, ck);
   const admission = level(s, 'admission') > 0 && s.toggles.admission;
   const uRun = admission ? Math.min(u, uOpt) : u;
   const phi = congestionFactor(uRun, knee, ck);
-  const raw = capacity > 0 ? Math.min(uRun, 1) * capacity * phi : 0;
-  if (u < knee) bottleneck = 'compute';
-  const util = demand > 0 ? raw / demand : 0;
+  const delivered = u > 0 ? (Math.min(uRun, 1) * phi) / u : 1;
+
+  const demand = nTrain * gpuRate;
+  const capacity = u > 0 ? demand / u : Infinity;
+  const raw = demand * delivered;
+  const util = nTrain > 0 ? delivered : 0;
   // The generation multiplier scales delivered work, after the compute/fabric min(),
   // so the network balance of a run is the same in every generation.
-  const thr = raw * genMult;
+  const throughput = N.of(raw * genMult);
+  const trainingRate = level(s, 'scheduler') > 0 ? throughput : N.zero;
+
+  // ---- Serving revenue ----
+  // KV transfers over a congested fabric delay first tokens: serving slows with it.
+  const servePerGpu = decodePerGpu * (disagg ? delivered : 1) * genMult;
+  const servingCap = nServe * servePerGpu;
+  const userDemand = servingUnlocked
+    ? K.serving.demand.d0 *
+      Math.pow(8 / loss, K.serving.demand.q) *
+      capDemandMult(s.caps) *
+      genMult *
+      (1 + s.hype)
+    : 0;
+  const served = Math.min(servingCap, userDemand);
+  const servingIdle = servingCap > 0 ? 1 - served / servingCap : 0;
+  const servingUnmet = userDemand > 0 ? 1 - served / userDemand : 0;
+  const shareNeeded = servePerGpu > 0 && gpus > 0 ? Math.min(1, userDemand / (servePerGpu * gpus)) : 0;
 
   const pricePerToken = servingUnlocked
-    ? N.of(K.price.p0 * Math.pow(8 / loss, K.price.q) * capIncomeMult(s.caps) * FX.serving[level(s, 'serving')])
+    ? N.of(K.price.p0 * Math.pow(8 / loss, K.price.q) * capIncomeMult(s.caps))
     : N.zero;
-  const servingRate = N.of(nServe * gpuRate * genMult);
+  const servingRate = N.of(served);
   const income = N.add(N.of(K.grantIncome), N.mul(servingRate, N.toNumber(pricePerToken)));
-
-  const throughput = N.of(thr);
-  const trainingRate = level(s, 'scheduler') > 0 ? throughput : N.zero;
 
   return {
     loss,
@@ -124,19 +219,38 @@ export function derive(s: GameState): Derived {
     imbalance,
     knee,
     congestionK: ck,
+    portsPerSwitch: fab.portsPerSwitch,
+    litSwitches,
+    uplinksPerSwitch,
+    oversub,
+    fabricLoadPerGpu,
+    hotSwitchLoad,
+    switchUplinkCap,
     demand,
     capacity,
     bottleneck,
+    uPort,
+    uFabric,
     u,
     uRun,
     uOpt,
     phi,
+    delivered,
     util,
     throughput,
     trainingRate,
+    servingUnlocked,
+    batch,
+    servingEff,
+    disagg,
+    servePerGpu,
+    servingCapacity: N.of(servingCap),
+    servingDemand: N.of(userDemand),
+    servingRate,
+    servingIdle,
+    servingUnmet,
+    shareNeeded,
     pricePerToken,
     income,
-    servingRate,
-    servingUnlocked,
   };
 }

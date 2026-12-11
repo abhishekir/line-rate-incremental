@@ -25,8 +25,10 @@ export interface GameState {
   tokens: Num;
   /** Tokens trained across all runs (drives prestige multiplier). */
   lifetimeTokens: Num;
-  /** Training GPUs vs serving GPUs split, 0..1. */
+  /** Share of GPUs serving users, 0..1. */
   servingShare: number;
+  /** Serving budget: the most the autoscaler may move to serving. */
+  servingMax: number;
 
   /** Upgrade levels by id (repeatables count purchases; tiers count levels). */
   levels: Record<string, number>;
@@ -34,7 +36,8 @@ export interface GameState {
   fabric: {
     stage: Stage;
     ports: number;
-    uplinks: number;
+    /** Fabric modules (stage 1) or spines (stage 2). */
+    modules: number;
     /** 0..1: hash skew drifts up, reset by rebalancing. */
     skew: number;
     hashSeed: number;
@@ -49,10 +52,13 @@ export interface GameState {
 
   /** Number of capabilities unlocked this run. */
   caps: number;
+  /** Launch hype: extra serving demand (× (1 + hype)) after a capability, decaying. */
+  hype: number;
 
   /** Player toggles for automation that can be switched off. */
-  toggles: { opsAgent: boolean; admission: boolean; autoRebalance: boolean };
+  toggles: { opsAgent: boolean; admission: boolean; autoRebalance: boolean; autoscaler: boolean };
   opsTimer: number;
+  autoscaleTimer: number;
 
   prestige: {
     generation: number;
@@ -85,11 +91,12 @@ export function initialState(seed = 12345): GameState {
     tokens: N.zero,
     lifetimeTokens: N.zero,
     servingShare: 0,
+    servingMax: K.defaultServingShare,
     levels: { gpu: 1 },
     fabric: {
       stage: 0,
       ports: K.ports[0].start,
-      uplinks: 0,
+      modules: 0,
       skew: 0,
       hashSeed: seed >>> 0,
       rebalanceCooldown: 0,
@@ -99,8 +106,10 @@ export function initialState(seed = 12345): GameState {
     nextElephantAt: -1,
     elephantSplitTimer: 0,
     caps: 0,
-    toggles: { opsAgent: true, admission: true, autoRebalance: true },
+    hype: 0,
+    toggles: { opsAgent: true, admission: true, autoRebalance: true, autoscaler: true },
     opsTimer: 0,
+    autoscaleTimer: 0,
     prestige: { generation: 1, multiplier: 1, maxLinkTier: K.baseMaxLinkTier },
     revealed: {},
     lossHistory: [],

@@ -122,7 +122,7 @@ export class FabricView {
   private ensureLayout(s: GameState, d: Derived, w: number, h: number): Layout {
     const gpus = d.gpus;
     const nServe = Math.round(d.nServe);
-    const key = [s.fabric.stage, s.fabric.ports, s.fabric.uplinks, gpus, nServe, w, h].join('|');
+    const key = [s.fabric.stage, s.fabric.ports, s.fabric.modules, gpus, nServe, w, h].join('|');
     if (this.layout?.key === key) return this.layout;
     const old = this.layout;
     const l =
@@ -418,7 +418,7 @@ function layoutTor(s: GameState, gpus: number, nServe: number, w: number, h: num
 function layoutChassis(s: GameState, gpus: number, nServe: number, w: number, h: number): Layout {
   const l = emptyLayout();
   const nLc = Math.max(1, Math.round(s.fabric.ports / K.ports[1].per));
-  const nFm = Math.max(1, Math.round(s.fabric.uplinks / K.uplinks[1].per));
+  const nFm = Math.max(1, s.fabric.modules);
   const ch: Box = { x: w * 0.06, y: h * 0.1, w: w * 0.88, h: h * 0.5 };
   l.boxes.push({ box: ch, label: 'chassis', kind: 'chassis' });
   const fmY = ch.y + 26;
@@ -459,7 +459,7 @@ function layoutChassis(s: GameState, gpus: number, nServe: number, w: number, h:
       l.links.push(mkLink(lc.x + lc.w / 2, lc.y + lc.h, lc.x + lc.w / 2, gy - 2, false));
     }
   }
-  l.note = `${gpus}/${s.fabric.ports} ports · ${nLc} line cards · ${nFm} fabric modules · ${s.fabric.uplinks} ECMP links`;
+  l.note = `${gpus}/${s.fabric.ports} ports · ${nLc} line cards · ${nFm} fabric modules`;
   return l;
 }
 
@@ -467,7 +467,7 @@ function layoutLeafSpine(s: GameState, gpus: number, nServe: number, w: number, 
   const l = emptyLayout();
   const perLeaf = K.ports[2].per;
   const realLeaves = Math.max(1, Math.ceil(s.fabric.ports / perLeaf));
-  const realSpines = Math.max(2, Math.round(s.fabric.uplinks / K.uplinks[2].per));
+  const realSpines = Math.max(2, s.fabric.modules);
   const maxDrawn = Math.max(4, Math.floor((w - 40) / 22));
   const group = Math.ceil(realLeaves / maxDrawn);
   const nLeaves = Math.ceil(realLeaves / group);
@@ -519,7 +519,7 @@ function layoutLeafSpine(s: GameState, gpus: number, nServe: number, w: number, 
   }
   l.leafGroup = group;
   l.note =
-    `${gpus}/${s.fabric.ports} ports · ${realLeaves} leaves · ${realSpines} spines · ${s.fabric.uplinks} ECMP uplinks` +
+    `${gpus}/${s.fabric.ports} ports · ${realLeaves} leaves · ${realSpines} spines` +
     (group > 1 ? ` · each leaf drawn = ${group}` : '');
   return l;
 }

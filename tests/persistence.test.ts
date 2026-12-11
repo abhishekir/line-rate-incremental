@@ -57,6 +57,23 @@ describe('save / load', () => {
     expect(state.lossHistory).toEqual([]);
   });
 
+  it('migrates v1 saves: aggregate uplinks become fabric modules, serving splits into tiers', () => {
+    const v1 = serialize(initialState(3), 1000).replace('"v":2', '"v":1');
+    const env = JSON.parse(v1);
+    env.state.fabric = { ...env.state.fabric, stage: 1, ports: 48, uplinks: 24 };
+    delete env.state.fabric.modules;
+    env.state.levels = { gpu: 40, fabricModule: 2, serving: 2 };
+    const { state } = deserialize(JSON.stringify(env));
+    expect(state.fabric.modules).toBe(4);
+    expect('uplinks' in state.fabric).toBe(false);
+    expect(state.levels.fabricModule).toBe(2);
+    expect(state.levels.batching).toBe(1);
+    expect(state.levels.kvcache).toBe(1);
+    expect(state.levels.serving).toBeUndefined();
+    expect(state.toggles.autoscaler).toBe(true);
+    expect(state.hype).toBe(0);
+  });
+
   it('runs migrations in order and rejects saves from the future', () => {
     const migrations = {
       0: (st: any) => ({ ...st, a: 1 }),

@@ -55,6 +55,21 @@ function substep(s: GameState, dt: number, events?: EventSink): void {
   // --- Elephant flows ---
   updateElephant(s, dt, events);
 
+  // --- Launch hype decays ---
+  if (s.hype > 0) {
+    s.hype *= Math.exp(-dt / K.serving.hype.tau);
+    if (s.hype < 1e-4) s.hype = 0;
+  }
+
+  // --- Autoscaler: move GPUs between training and serving to track demand ---
+  if (level(s, 'autoscaler') > 0 && s.toggles.autoscaler && s.caps >= 1) {
+    s.autoscaleTimer += dt;
+    if (s.autoscaleTimer >= K.serving.autoscaleInterval) {
+      s.autoscaleTimer -= K.serving.autoscaleInterval;
+      autoscale(s);
+    }
+  }
+
   // --- Production ---
   const d = derive(s);
   if (N.gt(d.trainingRate, N.zero)) {
@@ -108,6 +123,22 @@ function updateElephant(s: GameState, dt: number, events?: EventSink): void {
     s.elephantSplitTimer = 0;
     emit(events, { type: 'elephantSpawn' });
   }
+}
+
+/**
+ * Set the serving share to meet demand with a little headroom, within the
+ * serving budget. Disaggregated serving slows when the fabric is congested,
+ * so iterate a few times.
+ */
+export function autoscale(s: GameState): void {
+  const cap = Math.min(1, Math.max(0, s.servingMax));
+  let x = s.servingShare;
+  for (let i = 0; i < 4; i++) {
+    s.servingShare = x;
+    const d = derive(s);
+    x = Math.min(cap, Math.max(0, d.shareNeeded * K.serving.autoscaleHeadroom));
+  }
+  s.servingShare = Math.round(x * 1000) / 1000;
 }
 
 /** Keep ports ahead of GPUs and uplinks ahead of demand, spending at most half the bank per buy. */

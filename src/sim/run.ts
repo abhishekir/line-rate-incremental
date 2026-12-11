@@ -43,10 +43,10 @@ for (const e of res.timeline) {
 
 if (!quiet) {
   console.log('\n--- snapshots ---');
-  console.log('run   time    tokens     loss   money      $/s        tok/s     GPUs  util   u     serve stage');
+  console.log('run   time    tokens     loss   money      $/s        tok/s     GPUs  util   uPort uFab  serve dem/cap stage');
   for (const s of res.snapshots) {
     console.log(
-      `${String(s.run).padStart(3)} ${fmtT(s.t)}  ${fmtN(s.tokens).padStart(9)}  ${s.loss.toFixed(2).padStart(5)}  ${fmtN(s.money).padStart(9)}  ${fmtN(s.income).padStart(9)}  ${fmtN(s.tokRate).padStart(9)}  ${String(s.gpus).padStart(5)}  ${(s.util * 100).toFixed(0).padStart(3)}%  ${s.u.toFixed(2)}  ${(s.share * 100).toFixed(0).padStart(3)}%  ${s.stage}`,
+      `${String(s.run).padStart(3)} ${fmtT(s.t)}  ${fmtN(s.tokens).padStart(9)}  ${s.loss.toFixed(2).padStart(5)}  ${fmtN(s.money).padStart(9)}  ${fmtN(s.income).padStart(9)}  ${fmtN(s.tokRate).padStart(9)}  ${String(s.gpus).padStart(5)}  ${(s.util * 100).toFixed(0).padStart(3)}%  ${s.uPort.toFixed(2)}  ${s.uFabric.toFixed(2)}  ${(s.share * 100).toFixed(0).padStart(3)}%  ${s.demandRatio.toFixed(2).padStart(6)}  ${s.stage}`,
     );
   }
 }
