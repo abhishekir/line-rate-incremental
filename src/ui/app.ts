@@ -19,6 +19,7 @@ import {
   rebalance,
   SAVE_KEY,
   serialize,
+  autoscalerActive,
   setServingShare,
   setToggle,
   simulateOffline,
@@ -36,6 +37,12 @@ import { FabricView, utilColor } from './fabricCanvas';
 import { duration, fmt, money, pct } from './format';
 import { drawLossChart } from './lossChart';
 import { Shop } from './shop';
+
+/** Oversubscription as "2:1". */
+function ratio(r: number): string {
+  if (!Number.isFinite(r) || r <= 0) return '—';
+  return r >= 1 ? `${+r.toFixed(r < 10 ? 2 : 1)}:1` : `1:${+(1 / r).toFixed(2)}`;
+}
 
 const params = new URLSearchParams(location.search);
 /** Dev/testing aid: ?speed=10 runs the sim 10× faster. */
@@ -161,12 +168,15 @@ export class App {
   }
 
   private fitToFabric(): void {
-    // Training GPUs that drive the hottest link exactly to the congestion optimum; the rest serve.
+    // Serving share that drives the hottest uplink exactly to the congestion optimum.
     const d = this.d;
     if (d.gpus <= 0 || d.bottleneck !== 'fabric') return;
-    const fabricCap = d.capacity; // = uplinks * linkCap / (1 + h)
-    const nTrain = (d.uOpt * fabricCap) / d.gpuRate;
-    setServingShare(this.s, Math.min(0.95, Math.max(0.05, 1 - nTrain / d.gpus)));
+    const hot = Math.min(d.gpus, d.portsPerSwitch);
+    const perGpu = (d.uOpt * d.switchUplinkCap) / (1 + d.imbalance) / hot; // allowed load per GPU
+    const g = d.gpuRate;
+    const kv = d.nServe > 0 ? (d.fabricLoadPerGpu - (1 - this.s.servingShare) * g) / Math.max(1e-9, this.s.servingShare) : 0;
+    const share = g > kv ? (g - perGpu) / (g - kv) : 0.95;
+    setServingShare(this.s, Math.min(0.95, Math.max(0.05, share)));
   }
 
   // ------------------------------------------------------------ events
@@ -183,8 +193,8 @@ export class App {
         case 'stage': {
           const msg =
             e.stage === 1
-              ? 'Chassis installed. Traffic between line cards is now ECMP-hashed across fabric modules — watch for hot links and rebalance.'
-              : 'Leaf-spine fabric online. Every leaf hashes flows across every spine.';
+              ? 'Chassis installed. Each line card reaches the others through the fabric modules, and flows are ECMP-hashed across those links — watch for hot links and rebalance.'
+              : 'Leaf-spine fabric online. Every fabric module became a spine; every leaf hashes flows across every spine.';
           this.toast('info', e.stage === 1 ? 'Chassis switch' : 'Leaf-spine fabric', msg, '', 6000);
           this.log('info', msg);
           break;
@@ -307,6 +317,9 @@ export class App {
     E.slider.addEventListener('pointerdown', () => (this.sliderDragging = true));
     E.slider.addEventListener('pointerup', () => (this.sliderDragging = false));
     E.fitBtn = h('button.btn', { onclick: () => this.fitToFabric(), title: 'Train with just enough GPUs to fill the fabric; serve with the rest' }, 'Fit training to fabric');
+    E.autoscaleCb = h('input', { type: 'checkbox' }) as HTMLInputElement;
+    E.autoscaleCb.addEventListener('change', () => setToggle(this.s, 'autoscaler', (E.autoscaleCb as HTMLInputElement).checked));
+    E.autoscale = h('label.toggle.hidden', { title: 'Moves GPUs between training and serving to meet demand, up to the slider' }, E.autoscaleCb, 'Autoscaler');
     E.servingCard = h(
       'section.card.hidden',
       {},
@@ -318,9 +331,28 @@ export class App {
         h('span.s', {}, 'Serving ', (E.nServe = h('b'))),
       ),
       h('div.split-row', {}, (E.trainRate = h('span.t')), (E.serveRate = h('span.s'))),
-      E.slider,
+      h('div.slider-wrap', {}, E.slider, (E.sliderMark = h('div.slider-mark.hidden'))),
+      (E.sliderLabel = h('div.slider-label')),
+      h(
+        'div.serve-meters',
+        {},
+        h(
+          'div.serve-meter',
+          { title: 'Tokens/s users want vs tokens/s your serving GPUs produce' },
+          h('div.k', {}, 'Demand', (E.demandV = h('span.v'))),
+          h('div.dbar', {}, (E.demandServed = h('div.served')), (E.demandGap = h('div.gap'))),
+          (E.demandSub = h('div.sub')),
+        ),
+        h(
+          'div.serve-meter',
+          { title: 'Decode is memory-bound: bigger batches use more of each GPU. The KV cache in HBM caps the batch.' },
+          h('div.k', {}, 'Decode batch', (E.batchV = h('span.v'))),
+          (E.kvSlots = h('div.kv-slots')),
+          (E.batchSub = h('div.sub')),
+        ),
+      ),
       (E.splitHint = h('div.hint')),
-      h('div', { style: 'margin-top:8px' }, E.fitBtn),
+      h('div.split-actions', {}, E.fitBtn, E.autoscale),
     );
 
     E.prestigeCard = h('section.card.prestige-card.hidden');
@@ -344,7 +376,7 @@ export class App {
       'section.card',
       {},
       h('h2', {}, 'Fabric', (E.fabricAside = h('span.aside'))),
-      canvas,
+      this.fabric.root,
       h(
         'div.fabric-stats',
         {},
@@ -404,31 +436,81 @@ export class App {
 
     // Serving split
     reveal(E.servingCard, d.servingUnlocked);
-    if (d.servingUnlocked) {
-      if (!this.sliderDragging) (E.slider as HTMLInputElement).value = String(Math.round(s.servingShare * 100));
-      const nServeShown = Math.round(d.nServe);
-      setText(E.nTrain, `${fmt(d.gpus - nServeShown)} GPUs`);
-      setText(E.nServe, `${fmt(nServeShown)} GPUs`);
-      setText(E.trainRate, sched ? `${fmt(d.throughput)} tok/s` : `${fmt(N.mul(d.throughput, K.clickSeconds))} tok/step`);
-      setText(E.serveRate, `${money(N.sub(d.income, N.of(K.grantIncome)))}/s`);
-      const idle = d.nTrain * (1 - d.util);
-      if (d.util < 0.9 && d.nTrain > 0) {
-        E.splitHint.className = 'hint ' + (d.util < 0.6 ? 'bad' : 'warn');
-        setText(
-          E.splitHint,
-          `Training is network-bound: ~${fmt(idle)} GPUs' worth of compute sits idle. Serving GPUs don't touch the training fabric.`,
-        );
-      } else {
-        E.splitHint.className = 'hint';
-        setText(E.splitHint, 'Serving earns money now; training earns capabilities (and better prices) later.');
-      }
-      setHidden(E.fitBtn, !(d.bottleneck === 'fabric' && Math.abs(d.u - d.uOpt) > 0.08));
-    }
+    if (d.servingUnlocked) this.updateSplit(s, d, sched);
 
     this.updateFabricPanel(s, d);
     this.updatePrestige(s);
     this.shop.update(now);
     setText(E.shopAside, `${fmt(d.gpus)} GPUs`);
+  }
+
+  private updateSplit(s: GameState, d: Derived, sched: boolean): void {
+    const E = this.el;
+    const auto = autoscalerActive(s);
+    const slider = E.slider as HTMLInputElement;
+    if (!this.sliderDragging) slider.value = String(Math.round((auto ? s.servingMax : s.servingShare) * 100));
+    reveal(E.sliderMark, auto);
+    if (auto) E.sliderMark.style.left = `${(s.servingShare * 100).toFixed(1)}%`;
+    setText(
+      E.sliderLabel,
+      auto
+        ? `Serving budget ${pct(s.servingMax)} · autoscaler using ${pct(s.servingShare)}`
+        : `Serving ${pct(s.servingShare)} of GPUs`,
+    );
+    const nServeShown = Math.round(d.nServe);
+    setText(E.nTrain, `${fmt(d.gpus - nServeShown)} GPUs`);
+    setText(E.nServe, `${fmt(nServeShown)} GPUs`);
+    setText(E.trainRate, sched ? `${fmt(d.throughput)} tok/s` : `${fmt(N.mul(d.throughput, K.clickSeconds))} tok/step`);
+    setText(E.serveRate, `${money(N.sub(d.income, N.of(K.grantIncome)))}/s`);
+
+    // Demand meter: served vs turned away (or idle capacity).
+    const dem = N.toNumber(d.servingDemand);
+    const cap = N.toNumber(d.servingCapacity);
+    const served = N.toNumber(d.servingRate);
+    const scale = Math.max(dem, cap, 1e-9);
+    setText(E.demandV, `${fmt(dem)} tok/s${s.hype > 0.05 ? ` · launch ×${(1 + s.hype).toFixed(1)}` : ''}`);
+    E.demandServed.style.width = `${((served / scale) * 100).toFixed(1)}%`;
+    const unmet = dem > cap;
+    E.demandGap.style.width = `${((Math.abs(dem - cap) / scale) * 100).toFixed(1)}%`;
+    E.demandGap.className = 'gap ' + (unmet ? 'unmet' : 'idle');
+    setText(
+      E.demandSub,
+      unmet
+        ? `serving ${fmt(served)} · ${pct(d.servingUnmet)} turned away`
+        : `serving all of it · ${pct(d.servingIdle)} of serving capacity idle`,
+    );
+
+    // KV cache / batch meter
+    const slots = Math.max(1, Math.round(d.batch));
+    setText(E.batchV, `${Math.round(d.batch)} seqs/GPU`);
+    const shown = Math.min(48, slots);
+    if (E.kvSlots.dataset.n !== String(shown)) {
+      E.kvSlots.dataset.n = String(shown);
+      E.kvSlots.replaceChildren(...Array.from({ length: shown }, () => h('i')));
+    }
+    setText(E.batchSub, `${pct(d.servingEff)} of a GPU's compute while decoding${d.disagg ? ' · disaggregated' : ''}`);
+
+    reveal(E.autoscale, level(s, 'autoscaler') > 0);
+    (E.autoscaleCb as HTMLInputElement).checked = s.toggles.autoscaler;
+
+    const idleTrain = d.nTrain * (1 - d.util);
+    let hint = 'Serving earns money now; training earns capabilities (and better prices) later.';
+    let cls = 'hint';
+    if (d.util < 0.9 && d.nTrain > 0) {
+      cls = 'hint ' + (d.util < 0.6 ? 'bad' : 'warn');
+      hint = `Training is network-bound: ~${fmt(idleTrain)} GPUs' worth of compute sits idle. ${
+        d.disagg ? 'Serving GPUs ship KV cache over the same fabric.' : 'Serving GPUs barely touch the training fabric.'
+      }`;
+    } else if (unmet && d.servingUnmet > 0.15) {
+      cls = 'hint warn';
+      hint = `${pct(d.servingUnmet)} of users are turned away. More serving GPUs, or bigger decode batches (KV-cache upgrades), would earn it.`;
+    } else if (!unmet && d.servingIdle > 0.15 && d.nServe >= 1) {
+      cls = 'hint warn';
+      hint = `~${fmt(d.nServe * d.servingIdle)} serving GPUs have no requests. Train with them${auto ? '' : ', or buy the autoscaler'}.`;
+    }
+    E.splitHint.className = cls;
+    setText(E.splitHint, hint);
+    setHidden(E.fitBtn, !(d.bottleneck === 'fabric' && Math.abs(d.u - d.uOpt) > 0.08));
   }
 
   private updateCaps(s: GameState, d: Derived): void {
@@ -474,7 +556,11 @@ export class App {
   private updateFabricPanel(s: GameState, d: Derived): void {
     const E = this.el;
     const stage = s.fabric.stage;
-    setText(E.fabricAside, `${K.linkSpeeds[level(s, 'optics')]}G · ${['ToR', 'chassis', 'leaf-spine'][stage]}`);
+    setText(
+      E.fabricAside,
+      `${K.linkSpeeds[level(s, 'optics')]}G · ${['ToR', 'chassis', 'leaf-spine'][stage]}` +
+        (stage > 0 ? ` · ${ratio(d.oversub)} oversubscribed` : ''),
+    );
     const m = (key: string, text: string, frac: number, color: string) => {
       setText(E[key], text);
       E[key + 'Bar'].style.width = `${Math.min(100, frac * 100).toFixed(1)}%`;
@@ -488,12 +574,29 @@ export class App {
     m('mUtil', d.nTrain > 0 ? pct(d.util) : '—', d.util, d.util > 0.95 ? '#39d98a' : d.util > 0.6 ? '#ffc857' : '#ff5d5d');
 
     let note = '';
+    const priced = (id: string) => {
+      const def = UPGRADE_BY_ID[id];
+      if (!def.unlocked(s) || level(s, id) >= def.max(s)) return '';
+      return `${def.name(s)} (${money(def.cost(s))})`;
+    };
+    const sw = stage === 1 ? 'line card' : 'leaf';
     if (d.nTrain <= 0) note = 'No GPUs are training.';
-    else if (d.bottleneck === 'compute') note = 'Compute-bound: the fabric has headroom. More GPUs or faster GPUs pay off.';
-    else if (d.bottleneck === 'ports')
-      note = `Network-bound at the ports: each GPU's ${d.linkSpeed}G link is ${pct(d.u)} loaded. Faster optics or gradient tricks help; more GPUs help only linearly.`;
-    else
-      note = `Network-bound in the fabric: ECMP links are ${pct(d.uRun)} loaded on the hottest path. Add ${stage === 1 ? 'fabric modules' : 'spines'}, rebalance, or move GPUs to serving.`;
+    else if (d.bottleneck === 'compute')
+      note = 'Compute-bound: the network has headroom. More GPUs or faster GPUs pay off.';
+    else if (d.bottleneck === 'ports') {
+      const fix = priced('optics');
+      note =
+        `Network-bound at the GPU ports: each ${d.linkSpeed}G link is ${pct(d.uPort)} loaded. ` +
+        (fix ? `${fix} would fix it; ` : '') +
+        'gradient bucketing and compression help too.';
+    } else {
+      const fix = priced(stage === 1 ? 'fabricModule' : 'spine');
+      note =
+        `Network-bound in the fabric: the fullest ${sw}'s ${d.uplinksPerSwitch} uplinks are ${pct(d.uFabric)} loaded ` +
+        `(${ratio(d.oversub)} oversubscribed, hottest ECMP link +${pct(d.imbalance)}). ` +
+        (fix ? `Add a ${fix}, ` : '') +
+        'rebalance, or move GPUs to serving.';
+    }
     if (level(s, 'admission') > 0 && s.toggles.admission && d.u > d.uOpt) note += ' Admission control is holding offered load at the optimum.';
     setText(E.bottleneck, note);
 
