@@ -628,8 +628,8 @@ export class App {
                 await navigator.clipboard.writeText(exportArea.value);
                 setText(msg, 'Copied.');
               } catch {
-                document.execCommand('copy');
-                setText(msg, 'Copied.');
+                const ok = document.execCommand('copy');
+                setText(msg, ok ? 'Copied.' : 'Select the text above and copy it.');
               }
             },
           },
@@ -662,8 +662,18 @@ export class App {
         h(
           'button.btn.danger',
           {
-            onclick: () => {
-              if (!confirm('Erase all progress and start over?')) return;
+            onclick: (e: Event) => {
+              // Two-click confirm in the page: native confirm() is blocked in sandboxed frames.
+              const btn = e.currentTarget as HTMLButtonElement;
+              if (btn.dataset.armed !== '1') {
+                btn.dataset.armed = '1';
+                btn.textContent = 'Click again to erase everything';
+                setTimeout(() => {
+                  btn.dataset.armed = '';
+                  btn.textContent = 'Hard reset';
+                }, 4000);
+                return;
+              }
               this.s = initialState((Math.random() * 2 ** 32) >>> 0);
               this.save();
               m.close();
