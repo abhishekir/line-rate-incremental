@@ -53,6 +53,15 @@ import {
   type GameEvent,
   type GameState,
   type OfflineSummary,
+  fmtCount,
+  layerChildName,
+  layerItem,
+  layerModuleName,
+  maxStage,
+  stageCaps,
+  stageGen,
+  STAGES,
+  TOPOLOGY,
 } from '../core';
 import { h, reveal, setHidden, setText } from './dom';
 import { FabricView, utilColor } from './fabricCanvas';
@@ -232,11 +241,8 @@ export class App {
           break;
         }
         case 'stage': {
-          const msg =
-            e.stage === 1
-              ? 'Chassis installed. Each line card reaches the others through the fabric modules, and flows are ECMP-hashed across those links — watch for hot links and rebalance.'
-              : 'Leaf-spine fabric online. Every fabric module became a spine; every leaf hashes flows across every spine.';
-          this.toast('info', e.stage === 1 ? 'Chassis switch' : 'Leaf-spine fabric', msg, '', 6000);
+          const msg = STAGE_MESSAGES[e.stage] ?? '';
+          this.toast('info', TOPOLOGY[e.stage - 1]?.name ?? 'Fabric', msg, e.stage >= 3 ? `GPU price per lot resets: they ship ${fmtCount(K.scale.unit[e.stage])} at a time now.` : '', 7000);
           this.log('info', msg);
           break;
         }
@@ -268,6 +274,13 @@ export class App {
           );
           break;
         case 'switchFailed': {
+          if (e.level >= 5) {
+            const what = `${e.level === 5 ? 'Long-haul route LH' : 'Subsea cable SUB'}${e.module + 1}`;
+            const how = e.level === 5 ? 'A backhoe found the fiber.' : 'An anchor dragged across the cable.';
+            this.toast('warn', `${what} cut`, `${how} Its links are dark until a crew splices it.`, '', 5000);
+            this.log('warn', `${what} cut. ${how}`);
+            break;
+          }
           const what = this.s.fabric.stage === 1 ? `Fabric module FM${e.module + 1}` : `Spine S${e.module + 1}`;
           this.toast('warn', `${what} went dark`, 'A co-packaged laser failed. Its links are down until you replace it.', '', 5000);
           this.log('warn', `${what} went dark: laser failure.`);
@@ -693,8 +706,8 @@ export class App {
     const stage = s.fabric.stage;
     setText(
       E.fabricAside,
-      `${designOf(s) ? designOf(s)!.name + ' · ' : ''}${tierLabel(level(s, 'optics'))} · ${['ToR', 'chassis', 'leaf-spine'][stage]}` +
-        (stage > 0 ? ` · ${ratio(d.oversub)} oversubscribed` : ''),
+      `${designOf(s) ? designOf(s)!.name + ' · ' : ''}${tierLabel(level(s, 'optics'))} · ${STAGES[stage].short}` +
+        (stage >= 3 ? ` · ${d.layers.length} switching layers` : stage > 0 ? ` · ${ratio(d.oversub)} oversubscribed` : ''),
     );
     const m = (key: string, text: string, frac: number, color: string) => {
       setText(E[key], text);
@@ -724,13 +737,33 @@ export class App {
         `Network-bound at the GPU ports: each ${linkLabel(d.linkSpeed)} link is ${pct(d.uPort)} loaded. ` +
         (fix ? `${fix} would fix it; ` : '') +
         'gradient bucketing and compression help too.';
-    } else {
-      const fix = priced(stage === 1 ? 'fabricModule' : 'spine');
+    } else if (d.hotLevel <= 1) {
+      const fix = priced(layerItem(s, 1));
       note =
         `Network-bound in the fabric: the fullest ${sw}'s ${d.uplinksPerSwitch} uplinks are ${pct(d.uFabric)} loaded ` +
         `(${ratio(d.oversub)} oversubscribed, hottest ECMP link +${pct(d.imbalance)}). ` +
         (fix ? `Add a ${fix}, ` : '') +
         'rebalance, or move GPUs to serving.';
+    } else {
+      // An upper layer: pods → super-spines, buildings → campus core, …
+      const L = d.layers.find((l) => l.level === d.hotLevel)!;
+      const child = layerChildName(s, L.level);
+      const fix = priced(layerItem(s, L.level));
+      const relief = ['hierAllreduce', 'ocs', 'localSgd', 'laserRelay'].map(priced).filter(Boolean)[0];
+      note =
+        `Network-bound between ${plural(child)}: each ${child}'s ${fmtCount(L.uplinks)} uplinks to the ${plural(layerModuleName(s, L.level))} are ${pct(L.u)} loaded ` +
+        `(${ratio(L.oversub)} oversubscribed; ${pct(L.cross)} of its traffic leaves it). ` +
+        (fix ? `Add a ${fix}` : 'Every plane is installed') +
+        (relief ? `, or cut the traffic: ${relief}.` : '.');
+    }
+    // What the next fabric stage needs.
+    if (stage >= 2 && stage < maxStage(s.prestige.generation)) {
+      const next = TOPOLOGY[stage];
+      const capNeed = stageCaps(stage + 1);
+      if (s.caps < capNeed) note += ` Next fabric stage: ${next.name}, unlocked by ${CAPABILITIES[capNeed - 1].name}.`;
+      else if (s.fabric.ports < K.scale.nextAt[stage]) note += ` Next fabric stage: ${next.name}, once you have ${fmtCount(K.scale.nextAt[stage])} ports.`;
+    } else if (stage >= 2 && stage < K.scale.maxStage && stage === maxStage(s.prestige.generation)) {
+      note += ` Next fabric stage, ${TOPOLOGY[stage].name}, comes with generation ${stageGen(stage + 1)}.`;
     }
     if (level(s, 'admission') > 0 && s.toggles.admission && d.u > d.uOpt) note += ' Admission control is holding offered load at the optimum.';
     setText(E.bottleneck, note);
@@ -743,11 +776,15 @@ export class App {
     reveal(E.elephant, !!s.elephant);
     if (s.elephant) setText(E.elephant, `🐘 Elephant flow: +${pct(s.elephant.strength)} imbalance · ${Math.ceil(s.elephant.remaining)}s left`);
     reveal(E.failure, !!s.failure);
-    if (s.failure)
+    if (s.failure) {
+      const lv = s.failure.level ?? 1;
       setText(
         E.failure,
-        `⚠ ${stage === 1 ? 'FM' : 'S'}${s.failure.module + 1} dark · Replace (vendor in ${Math.ceil(s.failure.remaining)}s)`,
+        lv >= 5
+          ? `✂ ${lv === 5 ? 'LH' : 'SUB'}${s.failure.module + 1} cut · Splice it now (crew in ${Math.ceil(s.failure.remaining)}s)`
+          : `⚠ ${stage === 1 ? 'FM' : 'S'}${s.failure.module + 1} dark · Replace (vendor in ${Math.ceil(s.failure.remaining)}s)`,
       );
+    }
 
     const toggles: [keyof GameState['toggles'], string, string][] = [
       ['autoRebalance', 'autoRebalance', 'Auto-rebalance'],
@@ -1096,4 +1133,19 @@ export function exposeDebug(app: App): void {
     give: (m: number) => (app.s.money = N.add(app.s.money, N.of(m))),
     optimalUtilization,
   };
+}
+
+/** Log line and toast body when the fabric reaches a stage. */
+const STAGE_MESSAGES: Record<number, string> = {
+  1: 'Chassis installed. Each line card reaches the others through the fabric modules, and flows are ECMP-hashed across those links — watch for hot links and rebalance.',
+  2: 'Leaf-spine fabric online. Every fabric module became a spine; every leaf hashes flows across every spine.',
+  3: 'Pods online: your leaf-spine fabric is now pod 1, and super-spine planes join the pods. Click a pod in the fabric view to look inside.',
+  4: 'Campus online: buildings of 10 pods, joined by a campus core. Optical circuit switches can take the hashing out of it.',
+  5: 'Region online: campuses across a metro on DCI line systems. Round trips cost bandwidth here; local-SGD sync cuts the traffic.',
+  6: 'Continent online: regions on long-haul fiber routes. Fiber gets cut: splice it fast, or buy diverse paths.',
+  7: 'Planet online: continents on subsea cables. A laser relay constellation adds a path over every ocean.',
+};
+
+function plural(x: string): string {
+  return x.endsWith('s') ? `${x}es` : `${x}s`;
 }

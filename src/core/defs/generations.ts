@@ -11,6 +11,7 @@
  */
 import { K } from '../constants';
 import { CAPABILITIES } from './capabilities';
+import { maxStage, STAGES } from './scale';
 
 export interface GenerationName {
   name: string;
@@ -88,9 +89,11 @@ export function tierLabel(tier: number): string {
 /** What generation `gen`'s platform is, in one line. */
 export function generationSummary(gen: number): string {
   if (gen <= 1) return `Ports up to ${tierLabel(maxLinkTier(gen))}. The original GPU.`;
+  const st = STAGES[maxStage(gen)];
   return (
     `Switch ASIC: ports up to ${tierLabel(maxLinkTier(gen))}. ` +
-    `Accelerator: ${accelName(maxAccel(gen))} (×${fmtMult(Math.pow(K.prestige.computeGain, maxAccel(gen)))} compute vs. the original).`
+    `Accelerator: ${accelName(maxAccel(gen))} (×${fmtMult(Math.pow(K.prestige.computeGain, maxAccel(gen)))} compute vs. the original). ` +
+    `Cluster: up to ${st.short} scale (≈${st.scale}).`
   );
 }
 

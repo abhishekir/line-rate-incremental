@@ -18,6 +18,7 @@ import { h, setupCanvas } from './dom';
 import { fmt, pct } from './format';
 import { linkLabel, tierLabel } from '../core';
 import { THEMES, type Theme } from './themes';
+import { ScaleOverview, viewInfo, type ScaleHit } from './scaleView';
 
 interface Box {
   x: number;
@@ -172,6 +173,15 @@ export class FabricView {
   /** 0..1 activity from recent manual steps (set by the UI on click). */
   clickPulse = 0;
   private theme: Theme = THEMES[0];
+  /** Past leaf-spine: which child is open at each level (empty = the whole cluster). */
+  private nav: number[] = [];
+  private navStage = -1;
+  private overview = new ScaleOverview();
+  private scaleHit: ScaleHit | null = null;
+  /** Drawing one pod of a bigger cluster as a leaf-spine fabric. */
+  private podView = false;
+  /** The whole cluster while podView draws one pod of it. */
+  private real: { s: GameState; d: Derived } | null = null;
 
   setTheme(t: Theme): void {
     this.theme = t;
@@ -192,6 +202,20 @@ export class FabricView {
     canvas.addEventListener('pointerdown', (e) => {
       this.mouse = pos(e);
       this.hovered = true;
+      if (this.navStage >= 3) {
+        // Breadcrumbs and the overview inset navigate; a group drills in.
+        const crumb = this.overview.crumbHit(this.mouse.x, this.mouse.y);
+        if (crumb !== null) return this.navigate(this.nav.slice(0, crumb));
+        if (this.overview.insetHit(this.mouse.x, this.mouse.y)) return this.navigate([]);
+        if (!this.podView) {
+          const hit = this.overview.hitTest(this.mouse.x, this.mouse.y);
+          if (hit?.type === 'child') return this.navigate([...this.nav, hit.i]);
+          this.scaleHit = hit;
+          this.pinned = !!hit;
+          this.lastTip = 0;
+          return;
+        }
+      }
       // Click pins the inspector on a target; clicking empty space unpins.
       this.hit = this.hitTest(this.mouse.x, this.mouse.y);
       this.pinned = !!this.hit;
@@ -201,8 +225,18 @@ export class FabricView {
       if (!this.pinned) {
         this.mouse = null;
         this.hit = null;
+        this.scaleHit = null;
       }
     });
+  }
+
+  private navigate(path: number[]): void {
+    this.nav = path;
+    this.pinned = false;
+    this.hit = null;
+    this.scaleHit = null;
+    this.lastTip = 0;
+    this.particles = [];
   }
 
   flashRehash(): void {
@@ -227,6 +261,29 @@ export class FabricView {
     this.w = w;
     this.h = h;
     this.time += dt;
+    if (s.fabric.stage !== this.navStage) {
+      this.navStage = s.fabric.stage;
+      this.navigate([]);
+    }
+    this.podView = false;
+    if (s.fabric.stage >= 3) {
+      const v = viewInfo(s, d.gpus, this.nav);
+      this.nav = v.path;
+      if (v.info.level >= 2) {
+        ctx.clearRect(0, 0, w, h);
+        if (this.mouse && !this.pinned) this.scaleHit = this.overview.hitTest(this.mouse.x, this.mouse.y);
+        this.overview.render(ctx, s, d, this.nav, w, h, this.time, this.theme, this.scaleHit);
+        this.updateScaleTip(s, d);
+        return;
+      }
+      // One pod: draw it as the leaf-spine fabric it is.
+      this.podView = true;
+      this.real = { s, d };
+      const share = d.gpus > 0 ? d.nServe / d.gpus : 0;
+      const g = v.info.nodeGpus;
+      s = { ...s, fabric: { ...s.fabric, stage: 2, ports: v.info.nodePorts } };
+      d = { ...d, gpus: g, nServe: g * share, litSwitches: Math.ceil(g / K.fabric[2].portsPerSwitch) };
+    }
     const sc = this.ensureScene(s, d, w, h);
     const sched = level(s, 'scheduler') > 0;
     if (sched) this.phase = (this.phase + dt * 0.55) % 1;
@@ -256,15 +313,55 @@ export class FabricView {
     this.updateTip(s, d, sc);
   }
 
+  private updateScaleTip(s: GameState, d: Derived): void {
+    const hit = this.scaleHit;
+    if (!hit || !this.mouse) {
+      this.tip.classList.add('hidden');
+      return;
+    }
+    if (this.time - this.lastTip > 0.15) {
+      this.lastTip = this.time;
+      const rows = this.overview.describe(s, d, hit);
+      if (!rows) {
+        this.tip.classList.add('hidden');
+        return;
+      }
+      this.fillTip(rows);
+    }
+    this.placeTip();
+  }
+
+  private fillTip(rows: [string, ...(string | [string, string])[]]): void {
+    const [title, ...lines] = rows;
+    this.tip.replaceChildren(
+      h('div.tt', {}, title),
+      ...lines.map((ln) => (Array.isArray(ln) ? h('div.tr', {}, h('span.k', {}, ln[0]), h('span.v', {}, ln[1])) : h('div.tn', {}, ln))),
+    );
+  }
+
+  private placeTip(): void {
+    if (!this.mouse) return;
+    this.tip.classList.remove('hidden');
+    const tw = this.tip.offsetWidth;
+    const th = this.tip.offsetHeight;
+    let x = this.mouse.x + 14;
+    let y = this.mouse.y + 14;
+    if (x + tw > this.w - 4) x = this.mouse.x - tw - 14;
+    if (y + th > this.h - 4) y = Math.max(4, this.mouse.y - th - 14);
+    this.tip.style.left = `${Math.max(4, x)}px`;
+    this.tip.style.top = `${y}px`;
+  }
+
   // ---------------------------------------------------------------- scene
 
   private ensureScene(s: GameState, d: Derived, w: number, h: number): Scene {
     const nServe = Math.round(d.nServe);
     const idle = Math.round(d.nServe * d.servingIdle);
-    const key = [s.fabric.stage, s.fabric.ports, s.fabric.modules, d.gpus, nServe, idle, d.disagg, d.kvOnFabric, d.servingUnlocked, w, h].join('|');
+    const key = [s.fabric.stage, s.fabric.ports, s.fabric.modules, d.gpus, nServe, idle, d.disagg, d.kvOnFabric, d.servingUnlocked, w, h, this.nav.join('.')].join('|');
     if (this.scene?.key === key) return this.scene;
     const old = this.scene;
-    const front = d.servingUnlocked;
+    // Inside one pod of a big cluster the frontend network isn't drawn.
+    const front = d.servingUnlocked && !this.podView;
     const sc =
       s.fabric.stage === 0
         ? sceneTor(s, d, w, h, front)
@@ -436,7 +533,7 @@ export class FabricView {
           ctx.fillStyle = grad;
           roundRect(ctx, b.x, b.y, b.w, b.h, nd.kind === 'tor' ? 8 : 4);
           ctx.fill();
-          const dark = (nd.kind === 'spine' || nd.kind === 'fm') && s.failure?.module === nd.idx;
+          const dark = (nd.kind === 'spine' || nd.kind === 'fm') && !!s.failure && (s.failure.level ?? 1) === 1 && s.failure.module === nd.idx;
           ctx.strokeStyle = dark ? '#ff5d5d' : nd.kind === 'spine' || nd.kind === 'fm' ? th.accentDim : nd.lit ? th.line2 : th.line;
           ctx.lineWidth = dark ? 2 : 1;
           ctx.stroke();
@@ -832,13 +929,23 @@ export class FabricView {
     ctx.font = `11px ${MONO}`;
     ctx.textAlign = 'left';
     ctx.fillStyle = '#8a98a6';
-    const stageName = ['TOP-OF-RACK SWITCH', 'CHASSIS SWITCH', 'LEAF-SPINE FABRIC'][s.fabric.stage];
-    ctx.fillStyle = this.theme.accent;
-    ctx.fillText(`${stageName} · ${tierLabel(level(s, 'optics'))} links`, 12, 16);
+    if (this.podView) {
+      // Breadcrumb back up through the cluster, and the overview inset.
+      const real = this.real!;
+      const right = this.overview.drawCrumbs(ctx, real.s, this.nav, 12, 16, this.theme);
+      ctx.fillStyle = '#56636f';
+      ctx.font = `10px ${MONO}`;
+      ctx.fillText(`  · leaf-spine · ${tierLabel(level(s, 'optics'))} links`, right, 16);
+      this.overview.drawInset(ctx, real.s, real.d, this.nav, w, sc.front ? sc.front.bus.y - 30 : h, this.theme);
+    } else {
+      const stageName = ['TOP-OF-RACK SWITCH', 'CHASSIS SWITCH', 'LEAF-SPINE FABRIC'][s.fabric.stage];
+      ctx.fillStyle = this.theme.accent;
+      ctx.fillText(`${stageName} · ${tierLabel(level(s, 'optics'))} links`, 12, 16);
+    }
     ctx.fillStyle = '#56636f';
     ctx.font = `10px ${MONO}`;
     ctx.fillText(sc.note, 12, 30);
-    if (!this.hovered) {
+    if (!this.hovered && !this.podView) {
       ctx.textAlign = 'right';
       ctx.fillStyle = '#56636f';
       ctx.fillText('hover or tap anything to inspect', w - 12, 16);
@@ -917,21 +1024,9 @@ export class FabricView {
         this.tip.classList.add('hidden');
         return;
       }
-      const [title, ...lines] = rows;
-      this.tip.replaceChildren(
-        h('div.tt', {}, title),
-        ...lines.map((ln) => (Array.isArray(ln) ? h('div.tr', {}, h('span.k', {}, ln[0]), h('span.v', {}, ln[1])) : h('div.tn', {}, ln))),
-      );
+      this.fillTip(rows);
     }
-    this.tip.classList.remove('hidden');
-    const tw = this.tip.offsetWidth;
-    const th = this.tip.offsetHeight;
-    let x = this.mouse.x + 14;
-    let y = this.mouse.y + 14;
-    if (x + tw > this.w - 4) x = this.mouse.x - tw - 14;
-    if (y + th > this.h - 4) y = Math.max(4, this.mouse.y - th - 14);
-    this.tip.style.left = `${Math.max(4, x)}px`;
-    this.tip.style.top = `${y}px`;
+    this.placeTip();
   }
 
   /** Title, then [key, value] rows or plain note lines. */
@@ -939,7 +1034,7 @@ export class FabricView {
     const speed = linkLabel(d.linkSpeed);
     const swName = s.fabric.stage === 1 ? 'Line card' : 'Leaf';
     const modName = s.fabric.stage === 1 ? 'fabric module' : 'spine';
-    const perLink = K.fabric[s.fabric.stage].linksPerSwitch;
+    const perLink = K.fabric[Math.min(2, s.fabric.stage)].linksPerSwitch;
     if (hit.type === 'bus') {
       return [
         'Frontend network',

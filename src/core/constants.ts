@@ -43,6 +43,11 @@ export const K = {
     { start: 2, per: 1, max: 8 }, // 0: top-of-rack switch, port licenses
     { start: 16, per: 16, max: 128 }, // 1: chassis, line cards
     { start: 160, per: 32, max: 2048 }, // 2: leaf-spine, leaf switches (chassis ports + one leaf)
+    { start: 1024, per: 1024, max: 32 * 1024 }, // 3: pods of 32 leaves
+    { start: 10240, per: 10240, max: 32 * 10240 }, // 4: campus: buildings of 10 pods
+    { start: 102400, per: 102400, max: 32 * 102400 }, // 5: region: campuses of 10 buildings
+    { start: 1024000, per: 1024000, max: 32 * 1024000 }, // 6: continent: regions of 10 campuses
+    { start: 10240000, per: 10240000, max: 32 * 10240000 }, // 7: planet: continents of 10 regions
   ],
   /**
    * Switching layer above the GPU-facing switches. Stage 1: line cards (16 GPU
@@ -56,6 +61,50 @@ export const K = {
     { portsPerSwitch: 1, linksPerSwitch: 0, startModules: 0, maxModules: 0 }, // ToR: non-blocking ASIC
     { portsPerSwitch: 16, linksPerSwitch: 2, startModules: 2, maxModules: 12 },
     { portsPerSwitch: 32, linksPerSwitch: 4, startModules: 2, maxModules: 12 },
+  ],
+
+  /**
+   * Cluster scale (defs/scale.ts). Every `gensPerTier` generations the build
+   * may climb one stage past leaf-spine. Each stage ships GPUs in lots ×10
+   * bigger and adds a switching layer above the last. Prices of stages ≥ 3
+   * are in "GPU purchases": multiples of what the next lot of GPUs costs.
+   */
+  scale: {
+    gensPerTier: 3,
+    /** Highest stage reachable at all (planet). */
+    maxStage: 7,
+    /** GPUs per GPU purchase, by stage. */
+    unit: [1, 1, 1, 10, 100, 1e3, 1e4, 1e5],
+    /** Ports a stage needs before the next stage can be bought. */
+    nextAt: [6, 96, 512, 5 * 1024, 5 * 10240, 5 * 102400, 5 * 1024000, Infinity],
+    /** Climbing to stage ≥ 3 costs this many GPU purchases. */
+    stagePrice: 8,
+    /** A pod / building / campus / … costs this many GPU purchases, × growth per one owned. */
+    groupPrice: 3,
+    groupGrowth: 1.3,
+    /** An upper-layer switch plane costs this many GPU purchases, × growth per one owned. */
+    modulePrice: 1.5,
+    moduleGrowth: 1.45,
+    /**
+     * Capabilities gated at scale tier t need tierTokens[t] times the tokens of
+     * the base table. Clusters grow ≈×12 per tier; the first tier also frees
+     * most serving GPUs for training (demand doesn't grow with the cluster).
+     * Tuned with the bot for 20–40 minute generations.
+     */
+    tierTokens: [1, 16, 250, 3500, 30000, 330000],
+  },
+  /**
+   * Switching layers above the leaves, lowest first (level 2 = pods → super-spines).
+   * Each plane wires `childPorts / 8` links to every child: 8 planes = 1:1.
+   * `cross`: share of a child's traffic that leaves it once there are many
+   * children (× (1 − 1/lit)). `capMult`: usable share of a link's rate.
+   */
+  upper: [
+    { child: 'pod', childPorts: 1024, cross: 0.5, capMult: 1, start: 2, max: 12 },
+    { child: 'building', childPorts: 10240, cross: 0.4, capMult: 1, start: 2, max: 12 },
+    { child: 'campus', childPorts: 102400, cross: 0.3, capMult: 0.6, start: 2, max: 12 },
+    { child: 'region', childPorts: 1024000, cross: 0.25, capMult: 1, start: 2, max: 12 },
+    { child: 'continent', childPorts: 10240000, cross: 0.2, capMult: 1, start: 2, max: 12 },
   ],
 
   // ---- ECMP hash imbalance ----
@@ -84,13 +133,18 @@ export const K = {
     bountySeconds: 45,
     autoSplitInterval: 8,
   },
-  /** Co-packaged optics: a laser failure takes a spine / fabric module dark. */
+  /**
+   * A switch plane goes dark: a laser failure (co-packaged optics, level 1) or a
+   * fiber / subsea cable cut (continent and planet stages, levels 5–6).
+   */
   failure: {
     firstDelay: 120,
     minGap: 120,
     gapJitter: 120,
     /** Seconds until the vendor swaps it if nobody does. */
     duration: 75,
+    /** Cable cuts take longer for the crew to splice. */
+    cutDuration: 90,
   },
 
   // ---- Economy ----

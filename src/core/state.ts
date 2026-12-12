@@ -2,7 +2,8 @@ import { K } from './constants';
 import type { Num } from './num';
 import { N } from './num';
 
-export type Stage = 0 | 1 | 2;
+/** Fabric stage: 0 ToR, 1 chassis, 2 leaf-spine, 3 pods, 4 campus, 5 region, 6 continent, 7 planet. */
+export type Stage = number;
 
 export interface ElephantFlow {
   /** Added to hash imbalance on the hot link while active. */
@@ -36,8 +37,10 @@ export interface GameState {
   fabric: {
     stage: Stage;
     ports: number;
-    /** Fabric modules (stage 1) or spines (stage 2). */
+    /** Fabric modules (stage 1) or spines (stage ≥ 2): level-1 planes. */
     modules: number;
+    /** Planes at the layers above the leaves: [super-spine, campus core, DCI, long-haul, subsea]. */
+    upper: number[];
     /** 0..1: hash skew drifts up, reset by rebalancing. */
     skew: number;
     hashSeed: number;
@@ -96,8 +99,10 @@ export interface GameState {
 }
 
 export interface SwitchFailure {
-  /** Index of the failed spine / fabric module. */
+  /** Index of the failed plane at its level. */
   module: number;
+  /** Switching level: 1 = spine / fabric module (laser failure); 5–6 = long-haul / subsea cut. Missing = 1. */
+  level?: number;
   /** Seconds until the vendor swaps it on its own. */
   remaining: number;
 }
@@ -131,6 +136,7 @@ export function initialState(seed = 12345): GameState {
       stage: 0,
       ports: K.ports[0].start,
       modules: 0,
+      upper: [],
       skew: 0,
       hashSeed: seed >>> 0,
       rebalanceCooldown: 0,

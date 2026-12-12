@@ -2,12 +2,19 @@ import {
   bulkCost,
   buy,
   buyBlocker,
+  CAPABILITIES,
   cloneState,
   derive,
   isRevealed,
+  K,
   level,
   maxBuyable,
+  maxStage,
   N,
+  portItem,
+  stageCaps,
+  stageGen,
+  TOPOLOGY,
   UPGRADES,
   type Category,
   type GameEvent,
@@ -187,11 +194,14 @@ export class Shop {
 }
 
 function noPortHint(s: GameState): string {
-  const portId = ['portLicense', 'lineCard', 'leaf'][s.fabric.stage];
+  const portId = portItem(s.fabric.stage);
   const portDef = UPGRADES.find((u) => u.id === portId)!;
   if (level(s, portId) < portDef.max(s)) return `No free port — buy a ${portDef.name(s).toLowerCase()}`;
   const topo = UPGRADES.find((u) => u.id === 'topology')!;
-  if (level(s, 'topology') < topo.max(s)) return `Switch full — next: ${topo.name(s)} (${money(topo.cost(s))})`;
+  if (topo.unlocked(s)) return `Switch full — next: ${topo.name(s)} (${money(topo.cost(s))})`;
+  const st = s.fabric.stage;
+  if (st < maxStage(s.prestige.generation)) return `Fabric full — ${TOPOLOGY[st].name} needs ${CAPABILITIES[stageCaps(st + 1) - 1].name}`;
+  if (st < K.scale.maxStage) return `Fabric full — ${TOPOLOGY[st].name} comes with generation ${stageGen(st + 1)}`;
   return 'Fabric is at full size';
 }
 
