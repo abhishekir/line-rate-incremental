@@ -13,3 +13,4 @@ export * from './defs/capabilities';
 export * from './defs/upgrades';
 export * from './defs/generations';
 export * from './defs/designs';
+export * from './defs/scale';

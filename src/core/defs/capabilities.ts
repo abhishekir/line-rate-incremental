@@ -1,3 +1,8 @@
+import { K } from '../constants';
+import { lossAt, tokensForLoss } from '../formulas';
+import { N } from '../num';
+import { scaleTier, tierTokens } from './scale';
+
 export interface CapabilityDef {
   id: string;
   name: string;
@@ -15,7 +20,8 @@ export interface CapabilityDef {
   refreshBonus?: number;
 }
 
-export const CAPABILITIES: CapabilityDef[] = [
+/** Base table: thresholds as tuned for a leaf-spine cluster (see CAPABILITIES below). */
+const BASE: CapabilityDef[] = [
   {
     id: 'babbling',
     name: 'Babbling',
@@ -238,3 +244,17 @@ export const CAPABILITIES: CapabilityDef[] = [
     reveals: 'Price ×3. The end of the tree: every refresh from here needs it.',
   },
 ];
+
+/**
+ * Capabilities gated at a larger cluster scale need more tokens: the gate of
+ * a scale-tier-t generation needs tierTokens(t) times what the base table says
+ * (the cluster that reaches it is about 12^t times bigger). Generation g's
+ * gate is capability index firstGate + g − 2.
+ */
+export const CAPABILITIES: CapabilityDef[] = BASE.map((c, i) => {
+  const gen = Math.max(1, i - K.prestige.firstGate + 2);
+  const t = scaleTier(gen);
+  if (t === 0) return c;
+  const tokens = N.mul(tokensForLoss(c.threshold), tierTokens(t));
+  return { ...c, threshold: Math.round(lossAt(tokens) * 1e4) / 1e4 };
+});

@@ -6,6 +6,7 @@ import type { GameState } from '../state';
 import { level } from '../state';
 import { designFx, maxOpticsTier } from './designs';
 import { accelName, maxAccel, tierLabel } from './generations';
+import { gpuUnit, maxStage, stageCaps, STAGES, UPPER_LAYERS, upperModules } from './scale';
 
 export type Category = 'compute' | 'fabric' | 'efficiency' | 'serving' | 'automation';
 
@@ -75,7 +76,7 @@ function tier(
 function repeat(
   id: string,
   category: Category,
-  name: string,
+  name: string | ((s: GameState) => string),
   desc: (s: GameState) => string,
   base: number,
   growth: number,
@@ -94,7 +95,7 @@ function repeat(
     id,
     category,
     kind: 'repeat',
-    name: () => name,
+    name: typeof name === 'function' ? name : () => name,
     desc,
     max: opts.max,
     cost: (s) => (mult ? N.mul(geoCost(base, growth, index(s)), mult(s)) : geoCost(base, growth, index(s))),
@@ -111,14 +112,28 @@ const stageIs = (st: number) => (s: GameState) => s.fabric.stage === st;
 const switchCost = (s: GameState) => designFx(s).fabricCostMult ?? 1;
 const opticsCost = (s: GameState) => switchCost(s) * (designFx(s).opticsCostMult ?? 1);
 
-/** GPU ports plus the uplinks of line cards / leaves that have GPUs. */
+/** GPU ports plus the lit uplinks at every switching level. */
 export function fabricLinks(s: GameState): number {
   const gpus = level(s, 'gpu');
   const st = s.fabric.stage;
   if (st === 0) return gpus;
-  const f = K.fabric[st];
-  return gpus + Math.ceil(gpus / f.portsPerSwitch) * s.fabric.modules * f.linksPerSwitch;
+  const f = K.fabric[Math.min(2, st)];
+  let links = gpus + Math.ceil(gpus / f.portsPerSwitch) * s.fabric.modules * f.linksPerSwitch;
+  for (let L = 2; L <= st - 1; L++) {
+    const u = K.upper[L - 2];
+    links += Math.ceil(gpus / u.childPorts) * upperModules(s, L) * (u.childPorts / 8);
+  }
+  return links;
 }
+
+/** What the next lot of GPUs costs: stages ≥ 3 price their fabric in these. */
+export function gpuLotCost(s: GameState): number {
+  const u = gpuUnit(s);
+  return 10 * u * Math.pow(1.04, level(s, 'gpu') / u - 1);
+}
+
+/** Price in GPU purchases (switch hardware: merchant silicon makes it cheap). */
+const inLots = (s: GameState) => gpuLotCost(s) * switchCost(s);
 
 function ratio(ports: number, up: number): string {
   if (up <= 0) return '∞';
@@ -136,9 +151,96 @@ function moduleDesc(s: GameState, st: 1 | 2): string {
   );
 }
 
-function portStageMax(st: 0 | 1 | 2) {
+function portStageMax(st: number) {
   const p = K.ports[st];
   return Math.round((p.max - p.start) / p.per);
+}
+
+/** "10", "1,000", … for a lot of GPUs. */
+function lotName(u: number): string {
+  return u.toLocaleString('en-US');
+}
+
+/** What a lot of GPUs ships as. */
+function lotNoun(u: number): string {
+  return u <= 10 ? 'rack' : u <= 100 ? 'row' : u <= 1000 ? 'hall' : u <= 1e4 ? 'building' : 'campus';
+}
+
+/** 1.2k, 3.4M, … */
+export function fmtCount(n: number): string {
+  if (n < 1e4) return Math.round(n).toLocaleString('en-US');
+  const units: [number, string][] = [
+    [1e9, 'B'],
+    [1e6, 'M'],
+    [1e3, 'k'],
+  ];
+  for (const [v, sfx] of units) if (n >= v) return `${+(n / v).toFixed(n / v < 10 ? 2 : n / v < 100 ? 1 : 0)}${sfx}`;
+  return String(n);
+}
+
+/** Next topology purchase, by current stage. */
+export const TOPOLOGY: { name: string; desc: string }[] = [
+  {
+    name: 'Chassis switch',
+    desc: `Modular chassis: line cards for GPU ports, fabric modules wired to every line card. Up to ${K.ports[1].max} ports.`,
+  },
+  {
+    name: 'Leaf-spine fabric',
+    desc: `Explode the chassis into leaf and spine switches; each fabric module becomes a spine. Up to ${K.ports[2].max} ports.`,
+  },
+  {
+    name: 'Pods',
+    desc: 'Split the fabric into pods of 32 leaves joined by super-spine planes: a third switching layer. GPUs ship 10 at a time. Built for ≈10k GPUs.',
+  },
+  {
+    name: 'Campus',
+    desc: 'Buildings of 10 pods, joined by a campus core. GPUs ship 100 at a time. Built for ≈100k GPUs.',
+  },
+  {
+    name: 'Region',
+    desc: 'Campuses across a metro, joined by data-center interconnect: coherent optics on dark fiber, with round trips long enough to cost bandwidth. GPUs ship 1,000 at a time. Built for ≈1M GPUs.',
+  },
+  {
+    name: 'Continent',
+    desc: 'Regions joined by long-haul fiber routes, and fiber gets cut. GPUs ship 10,000 at a time. Built for ≈10M GPUs.',
+  },
+  {
+    name: 'Planet',
+    desc: 'Continents joined by subsea cables. GPUs ship 100,000 at a time. Built for ≈100M GPUs.',
+  },
+  { name: 'Planet-scale fabric', desc: 'Nothing bigger to build.' },
+];
+
+const GROUP_DESC: Record<string, string> = {
+  pod: 'a new pod of 32 leaves and their spines, wired to every super-spine plane',
+  building: 'a new building of 10 pods, wired into every campus core plane',
+  campus: 'a new campus of 10 buildings, on every DCI line system',
+  region: 'a new region of 10 campuses, on every long-haul route',
+  continent: 'a new continent of 10 regions, landing every subsea cable',
+};
+
+function upperDesc(s: GameState, L: number): string {
+  const ly = K.upper[L - 2];
+  const m = upperModules(s, L);
+  return (
+    `${fmtCount(ly.childPorts / 8)} more links to every ${ly.child}. ` +
+    `Oversubscription ${ratio(8, m)} → ${ratio(8, m + 1)} (ECMP-hashed).`
+  );
+}
+
+/** A one-time upgrade priced in GPU purchases. */
+function lotTier(id: string, name: string, desc: string, lots: number, minStage: number): UpgradeDef {
+  return {
+    id,
+    category: 'efficiency',
+    kind: 'tier',
+    name: () => name,
+    desc: () => desc,
+    max: () => 1,
+    cost: (s) => N.of(lots * inLots(s)),
+    unlocked: (s) => s.fabric.stage >= minStage,
+    hideWhenMaxed: true,
+  };
 }
 
 export const UPGRADES: UpgradeDef[] = [
@@ -146,15 +248,20 @@ export const UPGRADES: UpgradeDef[] = [
   repeat(
     'gpu',
     'compute',
-    'GPU',
-    () => 'One more accelerator. Needs a free switch port.',
+    (s) => (gpuUnit(s) > 1 ? `${lotName(gpuUnit(s))} GPUs` : 'GPU'),
+    (s) =>
+      gpuUnit(s) > 1
+        ? `${lotName(gpuUnit(s))} more accelerators at once: at this scale they ship by the ${lotNoun(gpuUnit(s))}. Each needs a free switch port.`
+        : 'One more accelerator. Needs a free switch port.',
     10,
     1.04,
     {
       unlocked: () => true,
       max: () => Infinity,
-      index: (s) => level(s, 'gpu') - 1,
-      blocked: (s) => (level(s, 'gpu') >= s.fabric.ports ? 'No free switch port' : null),
+      // Priced per lot: a lot of u GPUs costs what one GPU did at index n/u.
+      index: (s) => level(s, 'gpu') / gpuUnit(s) - 1,
+      costMult: (s) => gpuUnit(s),
+      blocked: (s) => (level(s, 'gpu') + gpuUnit(s) > s.fabric.ports ? 'No free switch port' : null),
     },
   ),
   tier(
@@ -185,7 +292,7 @@ export const UPGRADES: UpgradeDef[] = [
     desc: (s) =>
       `New accelerator: swap all ${level(s, 'gpu')} GPUs. ×${K.prestige.computeGain} compute and ×${K.prestige.hbmGain} HBM per GPU, so ×${K.prestige.computeGain} the gradient traffic per port. GPUs bought later ship as this model.`,
     max: (s) => maxAccel(s.prestige.generation),
-    cost: (s) => N.of((K.prestige.accelPerGpu[level(s, 'accel')] ?? Infinity) * Math.max(1, level(s, 'gpu'))),
+    cost: (s) => N.of((K.prestige.accelPerGpu[level(s, 'accel')] ?? Infinity) * Math.max(1, level(s, 'gpu') / gpuUnit(s))),
     unlocked: (s) => maxAccel(s.prestige.generation) > 0 && s.caps >= 2,
     hideWhenMaxed: true,
   },
@@ -246,47 +353,74 @@ export const UPGRADES: UpgradeDef[] = [
     (s) => moduleDesc(s, 2),
     1.5e4,
     2.1,
-    { unlocked: stageIs(2), max: () => K.fabric[2].maxModules - K.fabric[2].startModules, costMult: switchCost },
+    { unlocked: (s) => s.fabric.stage >= 2, max: () => K.fabric[2].maxModules - K.fabric[2].startModules, costMult: switchCost },
   ),
-  tier(
-    'topology',
-    'fabric',
-    {
-      names: ['Chassis switch', 'Leaf-spine fabric'],
-      descs: [
-        `Modular chassis: line cards for GPU ports, fabric modules wired to every line card. Up to ${K.ports[1].max} ports.`,
-        `Explode the chassis into leaf and spine switches; each fabric module becomes a spine. Up to ${K.ports[2].max} ports.`,
-      ],
-      costs: [1200, 5e5],
+  ...STAGES.slice(3).map((st, i) =>
+    repeat(
+      st.portItem,
+      'fabric',
+      st.group[0].toUpperCase() + st.group.slice(1),
+      () => `+${fmtCount(K.ports[i + 3].per)} ports: ${GROUP_DESC[st.portItem]}.`,
+      K.scale.groupPrice,
+      K.scale.groupGrowth,
+      { unlocked: stageIs(i + 3), max: () => portStageMax(i + 3), costMult: inLots },
+    ),
+  ),
+  ...UPPER_LAYERS.map((ly) =>
+    repeat(ly.item, 'fabric', ly.module, (s) => upperDesc(s, ly.level), K.scale.modulePrice, K.scale.moduleGrowth, {
+      unlocked: (s) => s.fabric.stage >= ly.level + 1,
+      max: () => K.upper[ly.level - 2].max - K.upper[ly.level - 2].start,
+      costMult: inLots,
+    }),
+  ),
+  {
+    id: 'topology',
+    category: 'fabric',
+    kind: 'tier',
+    name: (s) => TOPOLOGY[Math.min(s.fabric.stage, TOPOLOGY.length - 1)].name,
+    desc: (s) => TOPOLOGY[Math.min(s.fabric.stage, TOPOLOGY.length - 1)].desc,
+    max: (s) => maxStage(s.prestige.generation),
+    cost: (s) => {
+      const st = s.fabric.stage;
+      return N.of(st < 2 ? [1200, 5e5][st] * switchCost(s) : K.scale.stagePrice * inLots(s));
     },
-    (s) =>
-      (s.fabric.stage === 0 && s.fabric.ports >= K.ports[0].max - 2) ||
-      (s.fabric.stage === 1 && s.fabric.ports >= K.ports[1].max - 32),
-    {
-      costMult: switchCost,
-      onBuy: (s) => {
-        const st = (s.fabric.stage + 1) as 1 | 2;
+    costMult: switchCost,
+    unlocked: (s) =>
+      s.fabric.stage < maxStage(s.prestige.generation) &&
+      s.caps >= stageCaps(s.fabric.stage + 1) &&
+      (s.fabric.stage === 0 ? s.fabric.ports >= K.ports[0].max - 2 : s.fabric.ports >= K.scale.nextAt[s.fabric.stage]),
+    hideWhenMaxed: true,
+    onBuy: (s) => {
+      const st = s.fabric.stage + 1;
+      s.fabric.stage = st;
+      s.fabric.skew = 0;
+      if (st <= 2) {
         const f = K.fabric[st];
-        s.fabric.stage = st;
         s.fabric.ports = Math.max(s.fabric.ports, K.ports[st].start);
         // Fabric modules become spines one-for-one: a leaf's 32 ports over
         // 4 links per spine keeps the line cards' 16 ports over 2 per module.
         const modules = Math.min(f.maxModules, Math.max(f.startModules, s.fabric.modules));
         s.fabric.modules = modules;
         s.levels[st === 1 ? 'fabricModule' : 'spine'] = modules - f.startModules;
-        s.fabric.skew = 0;
-      },
+        return;
+      }
+      // Pods and up: round the ports up to whole groups and add a layer of planes on top.
+      const p = K.ports[st];
+      s.fabric.ports = Math.max(p.start, Math.ceil(s.fabric.ports / p.per) * p.per);
+      const up = s.fabric.upper.slice();
+      up[st - 3] = Math.max(up[st - 3] ?? 0, K.upper[st - 3].start);
+      s.fabric.upper = up;
     },
-  ),
+  },
   {
     id: 'optics',
     category: 'fabric',
     kind: 'tier',
     name: (s) => `${tierLabel(level(s, 'optics') + 1)} optics`,
     desc: (s) =>
-      `Re-cable all ${Math.max(8, fabricLinks(s))} links: ${tierLabel(level(s, 'optics'))} → ${tierLabel(level(s, 'optics') + 1)}. Priced per link.`,
+      `Re-cable all ${fmtCount(Math.max(8, fabricLinks(s)))} links: ${tierLabel(level(s, 'optics'))} → ${tierLabel(level(s, 'optics') + 1)}. Priced per link${gpuUnit(s) > 1 ? `, bought by the ${lotNoun(gpuUnit(s))}` : ''}.`,
     max: (s) => maxOpticsTier(s),
-    cost: (s) => N.of((K.opticsPerLink[level(s, 'optics')] ?? Infinity) * Math.max(8, fabricLinks(s)) * opticsCost(s)),
+    cost: (s) => N.of((K.opticsPerLink[level(s, 'optics')] ?? Infinity) * Math.max(8, fabricLinks(s) / gpuUnit(s)) * opticsCost(s)),
     costMult: opticsCost,
     unlocked: (s) => level(s, 'gpu') >= 2 || level(s, 'optics') > 0,
     hideWhenMaxed: true,
@@ -339,6 +473,42 @@ export const UPGRADES: UpgradeDef[] = [
       costs: [3000, 3e6],
     },
     (s) => s.caps >= 2,
+  ),
+
+  lotTier(
+    'hierAllreduce',
+    'Hierarchical all-reduce',
+    'Reduce inside each pod first, then send one shard per GPU across: traffic above the pods ×0.6.',
+    20,
+    3,
+  ),
+  lotTier(
+    'ocs',
+    'Optical circuit switches',
+    'Mirrors steer light between buildings: nothing to hash, so the campus core has no ECMP imbalance, and it carries ×1.5.',
+    25,
+    4,
+  ),
+  lotTier(
+    'localSgd',
+    'Local-SGD sync',
+    'Each campus trains on its own and syncs every few hundred steps: traffic between campuses and above ×0.3.',
+    30,
+    5,
+  ),
+  lotTier(
+    'diversePaths',
+    'Diverse fiber paths',
+    'Every route gets a second path on different poles and ducts: a cut takes down half a route, not all of it.',
+    30,
+    6,
+  ),
+  lotTier(
+    'laserRelay',
+    'Laser relay constellation',
+    'Satellites with laser crosslinks add a path over every ocean: the subsea layer carries ×1.5.',
+    40,
+    7,
   ),
 
   // ---------------- Serving ----------------
@@ -463,4 +633,15 @@ export const PURCHASE_EFFECTS: Record<string, (s: GameState) => void> = {
   leaf: (s) => (s.fabric.ports += K.ports[2].per),
   fabricModule: (s) => (s.fabric.modules += 1),
   spine: (s) => (s.fabric.modules += 1),
+  ...Object.fromEntries(STAGES.slice(3).map((st, i) => [st.portItem, (s: GameState) => (s.fabric.ports += K.ports[i + 3].per)])),
+  ...Object.fromEntries(
+    UPPER_LAYERS.map((ly) => [
+      ly.item,
+      (s: GameState) => {
+        const up = s.fabric.upper.slice();
+        up[ly.level - 2] = (up[ly.level - 2] ?? 0) + 1;
+        s.fabric.upper = up;
+      },
+    ]),
+  ),
 };

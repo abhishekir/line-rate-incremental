@@ -8,7 +8,7 @@ export type GameEvent =
   | { type: 'stage'; stage: number }
   | { type: 'reveal'; key: string }
   | { type: 'prestige'; generation: number; multiplier: number; design: string | null }
-  | { type: 'switchFailed'; module: number }
+  | { type: 'switchFailed'; module: number; level: number }
   | { type: 'switchReplaced'; manual: boolean }
   | { type: 'rebuild'; count: number };
 

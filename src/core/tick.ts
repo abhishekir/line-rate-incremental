@@ -1,5 +1,6 @@
-import { buy, rebalance, replaceSwitch, scheduleElephant, scheduleFailure, splitElephant } from './actions';
+import { buy, failuresPossible, rebalance, replaceSwitch, scheduleElephant, scheduleFailure, splitElephant } from './actions';
 import { designFx } from './defs/designs';
+import { cutsPossible, gpuUnit, layerItem, portItem, topLevel, upperModules } from './defs/scale';
 import { K } from './constants';
 import { derive } from './derive';
 import { UPGRADE_BY_ID } from './defs/upgrades';
@@ -98,16 +99,24 @@ function substep(s: GameState, dt: number, events?: EventSink): void {
 }
 
 function updateFailure(s: GameState, dt: number, events?: EventSink): void {
-  if (s.fabric.stage < 1 || !designFx(s).failures) return;
-  if (s.nextFailureAt < 0) scheduleFailure(s, true);
   if (s.failure) {
     s.failure.remaining -= dt;
     if (s.failure.remaining <= 0) replaceSwitch(s, events, false);
-  } else if (s.time >= s.nextFailureAt && s.fabric.modules >= 2) {
-    const module = Math.floor(nextRandom(s) * s.fabric.modules);
-    s.failure = { module, remaining: K.failure.duration };
-    emit(events, { type: 'switchFailed', module });
+    return;
   }
+  if (!failuresPossible(s)) return;
+  if (s.nextFailureAt < 0) scheduleFailure(s, true);
+  if (s.time < s.nextFailureAt) return;
+  // Which layers can fail: spines (co-packaged optics lasers), long-haul and subsea (cuts).
+  const levels: number[] = [];
+  if (designFx(s).failures && s.fabric.modules >= 2) levels.push(1);
+  if (cutsPossible(s)) for (let L = 5; L <= topLevel(s.fabric.stage); L++) if (upperModules(s, L) >= 2) levels.push(L);
+  if (!levels.length) return;
+  const L = levels[Math.floor(nextRandom(s) * levels.length)];
+  const n = L === 1 ? s.fabric.modules : upperModules(s, L);
+  const module = Math.floor(nextRandom(s) * n);
+  s.failure = { module, level: L, remaining: L === 1 ? K.failure.duration : K.failure.cutDuration };
+  emit(events, { type: 'switchFailed', module, level: L });
 }
 
 function updateElephant(s: GameState, dt: number, events?: EventSink): void {
@@ -163,13 +172,14 @@ export function autoscale(s: GameState): void {
 
 /** Keep ports ahead of GPUs and uplinks ahead of demand, spending at most half the bank per buy. */
 export function runOpsAgent(s: GameState, events?: EventSink): void {
-  const portId = ['portLicense', 'lineCard', 'leaf'][s.fabric.stage];
-  const upId = ['', 'fabricModule', 'spine'][s.fabric.stage];
+  const portId = portItem(s.fabric.stage);
   const cheap = (id: string) => N.gte(N.mul(s.money, 0.5), UPGRADE_BY_ID[id].cost(s));
-  if (s.fabric.ports - level(s, 'gpu') <= 2 && cheap(portId)) buy(s, portId, 1, events);
-  if (upId) {
+  if (s.fabric.ports - level(s, 'gpu') <= 2 * gpuUnit(s) && cheap(portId)) buy(s, portId, 1, events);
+  if (s.fabric.stage >= 1) {
     const d = derive(s);
-    if (d.bottleneck === 'fabric' && d.u > d.uOpt * 0.95 && cheap(upId)) buy(s, upId, 1, events);
+    // Add a plane at whichever layer runs hottest.
+    const upId = d.hotLevel > 0 ? layerItem(s, d.hotLevel) : '';
+    if (upId && d.bottleneck === 'fabric' && d.u > d.uOpt * 0.95 && cheap(upId)) buy(s, upId, 1, events);
   }
 }
 

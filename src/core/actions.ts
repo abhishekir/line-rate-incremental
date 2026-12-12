@@ -8,6 +8,7 @@ import { CAPABILITIES } from './defs/capabilities';
 import { designFx, designOffers, DESIGN_BY_ID } from './defs/designs';
 import { gateCaps, maxLinkTier, startAccel, startLinkTier } from './defs/generations';
 import { PURCHASE_EFFECTS, UPGRADE_BY_ID, UPGRADES, type UpgradeDef } from './defs/upgrades';
+import { cutsPossible, gpuUnit } from './defs/scale';
 import { emit, type EventSink } from './events';
 import { geoCostBulk, geoMaxAffordable, lossAt } from './formulas';
 import type { Num } from './num';
@@ -57,7 +58,7 @@ export function maxBuyable(s: GameState, id: string): number {
   const g = def.geo!;
   const mult = def.costMult?.(s) ?? 1;
   let n = geoMaxAffordable(g.base, g.growth, g.index(s), N.mul(s.money, 1 / mult));
-  if (id === 'gpu') n = Math.min(n, s.fabric.ports - level(s, 'gpu'));
+  if (id === 'gpu') n = Math.min(n, Math.floor((s.fabric.ports - level(s, 'gpu')) / gpuUnit(s)));
   else n = Math.min(n, def.max(s) - level(s, id));
   return Math.max(0, n);
 }
@@ -76,7 +77,8 @@ export function buy(s: GameState, id: string, count = 1, events?: EventSink): nu
     const def = UPGRADE_BY_ID[id];
     const cost = def.cost(s);
     s.money = N.sub(s.money, cost);
-    s.levels[id] = level(s, id) + 1;
+    // A GPU purchase is a lot of gpuUnit GPUs; everything else counts purchases.
+    s.levels[id] = level(s, id) + (id === 'gpu' ? gpuUnit(s) : 1);
     PURCHASE_EFFECTS[id]?.(s);
     const stageBefore = s.fabric.stage;
     def.onBuy?.(s);
@@ -146,9 +148,14 @@ export function scheduleElephant(s: GameState, first: boolean): void {
   s.nextElephantAt = s.time + (first ? E.firstDelay : E.minGap + nextRandom(s) * E.gapJitter);
 }
 
-/** Co-packaged optics: when the next laser failure takes a spine dark. */
+/** Whether planes can go dark: co-packaged optics lasers, or cable cuts at continent scale. */
+export function failuresPossible(s: GameState): boolean {
+  return s.fabric.stage >= 1 && (!!designFx(s).failures || cutsPossible(s));
+}
+
+/** When the next laser failure or cable cut takes a plane dark. */
 export function scheduleFailure(s: GameState, first: boolean): void {
-  if (s.fabric.stage < 1 || !designFx(s).failures) {
+  if (!failuresPossible(s)) {
     s.nextFailureAt = -1;
     return;
   }

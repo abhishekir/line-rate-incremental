@@ -1,5 +1,6 @@
 import { K } from './constants';
 import { designFx } from './defs/designs';
+import { topLevel, upperModules } from './defs/scale';
 import { CAPABILITIES } from './defs/capabilities';
 import { FX } from './defs/upgrades';
 import { congestionFactor, lossAt, optimalUtilization } from './formulas';
@@ -9,6 +10,33 @@ import type { GameState } from './state';
 import { level } from './state';
 
 export type Bottleneck = 'compute' | 'ports' | 'fabric';
+
+/** One switching layer: the uplinks from every child (leaf, pod, building, …) to the planes above. */
+export interface LayerLoad {
+  /** 1 = leaves → spines (or line cards → fabric modules), 2 = pods → super-spines, … */
+  level: number;
+  /** GPU ports under one child. */
+  childPorts: number;
+  /** Children installed, and those with GPUs. */
+  children: number;
+  lit: number;
+  /** Planes installed, and how many carry traffic (a dark one counts 0, or ½ with diverse paths). */
+  modules: number;
+  live: number;
+  /** Uplinks from each child: planes × links per plane. */
+  uplinks: number;
+  /** childPorts / uplinks (0 when no planes). */
+  oversub: number;
+  /** Share of a child's traffic that leaves it. */
+  cross: number;
+  /** Offered uplink load of the fullest child, tokens/s-equivalent. */
+  load: number;
+  /** Raw uplink bandwidth of one child, tokens/s-equivalent. */
+  cap: number;
+  imbalance: number;
+  /** Utilization of the hottest uplink at this layer. */
+  u: number;
+}
 
 export interface Derived {
   loss: number;
@@ -40,6 +68,10 @@ export interface Derived {
   hotSwitchLoad: number;
   /** Raw uplink bandwidth of one line card / leaf, tokens/s-equivalent. */
   switchUplinkCap: number;
+  /** Every switching layer, lowest first (empty at the ToR). */
+  layers: LayerLoad[];
+  /** Level of the hottest layer (0 = none). */
+  hotLevel: number;
 
   /** Training demand (tokens/s if never network-bound). */
   demand: number;
@@ -162,7 +194,7 @@ export function derive(s: GameState): Derived {
   // the traffic of the GPUs on it. GPUs fill switches in order, and the split
   // applies on each, so the fullest switch is the hottest. Empty switches'
   // uplinks are dark: they add nothing.
-  const fab = K.fabric[stage];
+  const fab = K.fabric[Math.min(2, stage)];
   const fabricLoadPerGpu = (1 - share) * gradLoad + share * kvLoadPerServer;
   const uPort = Math.max(nTrain > 0 ? gradLoad : 0, nServe > 0 ? kvLoadPerServer : 0) / linkCap;
   let uFabric = 0;
@@ -171,9 +203,13 @@ export function derive(s: GameState): Derived {
   let hotSwitchLoad = 0;
   let switchUplinkCap = 0;
   let litSwitches = 1;
+  const layers: LayerLoad[] = [];
+  let hotLevel = 0;
+  // A failed plane takes its links dark (half of them with diverse fiber paths).
+  const darkAt = (L: number) =>
+    s.failure && (s.failure.level ?? 1) === L ? (L >= 5 && level(s, 'diversePaths') > 0 ? 0.5 : 1) : 0;
   if (stage >= 1) {
-    // A failed spine / fabric module takes its links dark.
-    const liveModules = Math.max(0, s.fabric.modules - (s.failure ? 1 : 0));
+    const liveModules = Math.max(0, s.fabric.modules - darkAt(1));
     uplinksPerSwitch = liveModules * fab.linksPerSwitch;
     oversub = uplinksPerSwitch > 0 ? fab.portsPerSwitch / uplinksPerSwitch : Infinity;
     litSwitches = Math.ceil(gpus / fab.portsPerSwitch);
@@ -181,6 +217,59 @@ export function derive(s: GameState): Derived {
     switchUplinkCap = uplinksPerSwitch * linkCap * (fx.uplinkMult ?? 1);
     const effCap = switchUplinkCap / (1 + imbalance);
     uFabric = hotSwitchLoad <= 0 ? 0 : effCap > 0 ? hotSwitchLoad / effCap : Infinity;
+    layers.push({
+      level: 1,
+      childPorts: fab.portsPerSwitch,
+      children: Math.max(1, Math.ceil(s.fabric.ports / fab.portsPerSwitch)),
+      lit: litSwitches,
+      modules: s.fabric.modules,
+      live: liveModules,
+      uplinks: uplinksPerSwitch,
+      oversub,
+      cross: 1,
+      load: hotSwitchLoad,
+      cap: switchUplinkCap,
+      imbalance,
+      u: uFabric,
+    });
+    hotLevel = 1;
+  }
+  // Layers above the leaves: only traffic bound for other children climbs,
+  // and with one child there is nowhere to go.
+  const baseImbalance = stage >= 1 ? K.hashImbalance[level(s, 'hashing')] * (1 + s.fabric.skew) * (fx.imbalanceMult ?? 1) : 0;
+  for (let L = 2; L <= topLevel(stage); L++) {
+    const def = K.upper[L - 2];
+    const modules = upperModules(s, L);
+    const live = Math.max(0, modules - darkAt(L));
+    const lit = Math.ceil(gpus / def.childPorts);
+    let cross = def.cross * (level(s, 'hierAllreduce') > 0 ? 0.6 : 1) * (L >= 4 && level(s, 'localSgd') > 0 ? 0.3 : 1);
+    cross *= lit > 1 ? 1 - 1 / lit : 0;
+    const capMult =
+      def.capMult * (L === 3 && level(s, 'ocs') > 0 ? 1.5 : 1) * (L === 6 && level(s, 'laserRelay') > 0 ? 1.5 : 1) * (fx.uplinkMult ?? 1);
+    const uplinks = live * (def.childPorts / 8);
+    const cap = uplinks * linkCap * capMult;
+    const imb = L === 3 && level(s, 'ocs') > 0 ? 0 : baseImbalance;
+    const load = Math.min(gpus, def.childPorts) * fabricLoadPerGpu * cross;
+    const uL = load <= 0 ? 0 : cap > 0 ? (load * (1 + imb)) / cap : Infinity;
+    layers.push({
+      level: L,
+      childPorts: def.childPorts,
+      children: Math.max(1, Math.ceil(s.fabric.ports / def.childPorts)),
+      lit,
+      modules,
+      live,
+      uplinks,
+      oversub: uplinks > 0 ? def.childPorts / uplinks : Infinity,
+      cross,
+      load,
+      cap,
+      imbalance: imb,
+      u: uL,
+    });
+    if (uL > uFabric) {
+      uFabric = uL;
+      hotLevel = L;
+    }
   }
   const u = Math.max(uPort, uFabric);
   let bottleneck: Bottleneck = uFabric > uPort ? 'fabric' : 'ports';
@@ -240,6 +329,8 @@ export function derive(s: GameState): Derived {
     fabricLoadPerGpu,
     hotSwitchLoad,
     switchUplinkCap,
+    layers,
+    hotLevel,
     demand,
     capacity,
     bottleneck,

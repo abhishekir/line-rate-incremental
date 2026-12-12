@@ -36,7 +36,8 @@ export function updateReveals(s: GameState, events?: EventSink): void {
     if (def.kind === 'tier' && level(s, def.id) >= def.max(s)) continue;
     const key = revealKey(s, def.id);
     if (s.revealed[key]) continue;
-    if (N.gte(N.mul(s.money, 2), def.cost(s))) {
+    // The next fabric stage past leaf-spine is a milestone: show it as soon as it unlocks.
+    if (N.gte(N.mul(s.money, 2), def.cost(s)) || (def.id === 'topology' && s.fabric.stage >= 2)) {
       s.revealed[key] = true;
       emit(events, { type: 'reveal', key });
     }

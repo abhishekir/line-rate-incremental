@@ -17,13 +17,14 @@ Retune, then run `npm run sim` to see the pacing.
 | `core/formulas.ts` | Loss curve, congestion, geometric costs. |
 | `core/defs/generations.ts` | Generation names, mottos, per-generation optics and accelerator limits, refresh gates. |
 | `core/defs/designs.ts` | Switch ASIC designs offered at each tape-out and their rule changes (`designFx`). |
+| `core/defs/scale.ts` | Fabric stages past leaf-spine: scale tiers, GPU lot size, upper switching layers, stage gates. |
 | `core/derive.ts` | `derive(state)` → every rate the UI and bot show (throughput, utilization, income…). |
 | `core/tick.ts` | `step(state, dt)` mutates; `tick(state, dt)` is the pure wrapper. Both subdivide into ≤ 0.25 s substeps. |
 | `core/actions.ts` | Player actions: train step, buy, rebalance, serving split, refresh (prestige). |
 | `core/save.ts` | Versioned save envelope, migrations, export strings. |
 | `core/offline.ts` | Offline catch-up (same `step()`, 1 s chunks, 8 h cap). |
 | `src/sim/` | Greedy bot + `npm run sim` balance report (`--design ID` forces one design every refresh). |
-| `src/ui/` | DOM + canvas rendering of the state. `ui/themes.ts` holds one colour palette per generation. |
+| `src/ui/` | DOM + canvas rendering of the state. `ui/themes.ts` holds one colour palette per generation; `ui/scaleView.ts` draws the pod-and-up overview. |
 
 Adding a later layer: add state fields (with defaults in `initialState`, so old
 saves pick them up through `mergeDefaults`), new rows in the defs tables, and
@@ -191,6 +192,52 @@ $50, 50G $20K, 100G $2M, 200G $20M, 400G $200M, 800G $2B, 1.6T $20B per link,
 (labels switch to P past 1000T). A bigger fabric costs more to re-cable. Generation g
 can buy up to tier g (25G in generation 1) and starts each build two tiers
 below that (never below 10G).
+
+## Scale tiers: 1k → 10M GPUs
+
+Every three generations the cluster can grow one fabric stage past leaf-spine,
+and each stage adds a switching layer on top of everything below it
+(`src/core/defs/scale.ts`, `K.scale`, `K.upper`). Scale tier
+`t = min(5, ⌊(gen − 1) / 3⌋)`; the highest stage generation g can build is
+`2 + t`.
+
+| Stage | Unlocks in gen | Needs capability | Needs ports | Port item (+ports) | New layer above it | GPU lot |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3 Pods (≈10k) | 4 | 8 | 512 | Pod (+1,024) | Super-spine planes | 10 |
+| 4 Campus (≈100k) | 7 | 11 | 5,120 | Building (+10,240) | Campus core planes | 100 |
+| 5 Region (≈1M) | 10 | 14 | 51,200 | Campus (+102,400) | DCI line systems (×0.6 capacity) | 1,000 |
+| 6 Continent (≈10M) | 13 | 17 | 512,000 | Region (+1.024M) | Long-haul routes | 10,000 |
+| 7 Planet (≈100M) | 16 | 20 | 5.12M | Continent (+10.24M) | Subsea cables | 100,000 |
+
+* **Climbing** costs 8 GPU lots and rounds ports up to whole groups. Up to 32
+  groups per stage. A group costs 3 lots × 1.3ⁿ; a plane costs 1.5 lots × 1.45ⁿ
+  (2 planes start installed, 12 max). Pricing in *lots* (the current price of
+  the next GPU purchase × switch cost) keeps the fabric relevant whatever the
+  GPU price has grown to.
+* **GPU lots.** From pods on, GPUs ship by the rack (10), hall (100), … The GPU
+  cost index is `n / unit`, so a climb resets the curve: a lot of ten at 5,000
+  GPUs costs ten times what one GPU did at 500. The cluster grows roughly ×10
+  per tier.
+  Accelerator swaps and optics re-cabling are also divided by the unit.
+* **Upper-layer load.** Every child (pod, building, …) gets `childPorts / 8`
+  uplinks to each plane. The share of its traffic that leaves it is
+  `cross × (1 − 1/lit children)` (base cross 0.5, 0.4, 0.3, 0.25, 0.2 going
+  up). Each layer has its own utilization; `uFabric` is the worst one and
+  `Derived.hotLevel` names it, so the bottleneck note and the ops agent point at
+  the right plane.
+* **Twists per stage** (one-off purchases, priced in lots): hierarchical
+  all-reduce (pods, 20 lots: traffic above the pods ×0.6), optical circuit
+  switches (campus, 25: no imbalance in the campus core, ×1.5 capacity),
+  local-SGD sync (region, 30: traffic above campuses ×0.3), diverse fiber paths
+  (continent, 30: a cut takes half a route), laser relay constellation (planet,
+  40: subsea ×1.5).
+* **Fiber cuts.** From continent on, a failure can be a long-haul or subsea
+  cut instead of a dead switch: one route goes dark for 90 s unless you pay to
+  splice it.
+* **Capability thresholds** scale with the tier the capability is gated in:
+  ×1, 16, 250, 3,500, 30,000, 330,000 tokens (`K.scale.tierTokens`). These are
+  set by measurement, not a formula: clusters grow ≈×11.7 per tier, and serving
+  takes a one-time larger share once the bigger model ships.
 
 ## Real-world basis
 
@@ -395,6 +442,16 @@ It reads `Derived` only and takes its colours from the current generation's them
 * Hover (or tap) any GPU, link, card/leaf, module/spine, the load balancer or
   users for live numbers; click to pin.
 
+**Past leaf-spine** (`src/ui/scaleView.ts`), the canvas shows the top switching
+layer: its planes along the top, the children below, every uplink coloured by
+that layer's load. Each level has its own look: pods as rack grids, buildings
+as blocks with lit windows, campuses on a metro ring, regions on a continent
+map with routes, continents on a rotating globe with subsea cables (far side
+dimmed). Click a child to drill in; one more level down is a single pod drawn
+with the leaf-spine view. Breadcrumbs (top-left) and the overview inset
+(bottom-right) step back up. Every view shows live per-child load, so a hot
+building or a cut route is visible from the top.
+
 ## Pacing (bot, `npm run sim`)
 
 Greedy bot, 4 clicks/s, seed 1. "Naive" = `--naive` (cheapest-first, never
@@ -454,3 +511,5 @@ between the top optics and the new accelerator; the refresh card says so.
 * `window.lineRate.give(1e6)`, `window.lineRate.buy('gpu', 10)` in the console.
 * `npm run sim -- --runs 2 --spend` (spend breakdown), `--naive` (cheapest-first
   player that never touches the split or rebalances), `--cps 2`.
+* `npx tsx src/sim/tune.ts 18 groupPrice=2` overrides `K.scale` fields and
+  prints run lengths, longest gaps, final GPU counts and stage climbs.

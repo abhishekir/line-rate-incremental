@@ -19,6 +19,11 @@ import {
   designFx,
   designOf,
   replaceSwitch,
+  layerItem,
+  maxStage,
+  portItem,
+  STAGES,
+  UPPER_LAYERS,
   tierLabel,
   refreshHardwareGain,
   cloneState,
@@ -180,7 +185,7 @@ function namedFix(s: GameState): string | null {
   const d = derive(s);
   if (d.nTrain <= 0 || d.bottleneck === 'compute') return null;
   if (d.bottleneck === 'ports') return 'optics';
-  return s.fabric.stage === 1 ? 'fabricModule' : 'spine';
+  return layerItem(s, d.hotLevel);
 }
 
 function visible(s: GameState, id: string, cfg: BotConfig): boolean {
@@ -192,7 +197,8 @@ function visible(s: GameState, id: string, cfg: BotConfig): boolean {
 export function candidates(s: GameState, cfg: BotConfig): Candidate[] {
   const base = scoreWithBestShare(s, cfg);
   const out: Candidate[] = [];
-  const portId = ['portLicense', 'lineCard', 'leaf'][s.fabric.stage];
+  const portId = portItem(s.fabric.stage);
+  const canClimb = UPGRADE_BY_ID.topology.unlocked(s) && level(s, 'topology') < maxStage(s.prestige.generation);
   for (const def of UPGRADES) {
     const id = def.id;
     if (!visible(s, id, cfg)) continue;
@@ -203,14 +209,15 @@ export function candidates(s: GameState, cfg: BotConfig): Candidate[] {
         if (buyBlocker(s, portId) === null || buyBlocker(s, portId) === 'Not enough money') {
           const c = evalBundle(s, [portId, 'gpu'], base, cfg);
           if (c) out.push(c);
-        } else if (UPGRADE_BY_ID.topology.unlocked(s) && level(s, 'topology') < 2) {
+        } else if (canClimb) {
           const c = evalBundle(s, ['topology', 'gpu'], base, cfg);
           if (c) out.push({ ...c, value: Math.max(c.value, 1e-6) });
         }
       }
       continue;
     }
-    if (AUTOMATION.has(id)) {
+    // Past leaf-spine, the next stage makes GPUs ship ×10 per lot: always worth climbing.
+    if (AUTOMATION.has(id) || (id === 'topology' && s.fabric.stage >= 2)) {
       out.push({ ids: [id], cost: N.toNumber(def.cost(s)), value: Infinity });
       continue;
     }
@@ -220,7 +227,21 @@ export function candidates(s: GameState, cfg: BotConfig): Candidate[] {
   }
   // Compute upgrades can hurt until the network catches up, and network upgrades
   // do nothing until it is the bottleneck: value the pairs a player would see.
-  const relief = ['optics', 'comm', 'fabricModule', 'spine', 'buffers', 'ecn', 'hashing'];
+  const relief = [
+    'optics',
+    'comm',
+    'fabricModule',
+    'spine',
+    'buffers',
+    'ecn',
+    'hashing',
+    ...UPPER_LAYERS.map((l) => l.item),
+    'hierAllreduce',
+    'ocs',
+    'localSgd',
+    'diversePaths',
+    'laserRelay',
+  ];
   const compute = ['precision', 'kernels', 'accel'];
   for (const a of relief) {
     for (const b of compute) {
@@ -232,8 +253,20 @@ export function candidates(s: GameState, cfg: BotConfig): Candidate[] {
       if (c && c.value > 1e-9) out.push(c);
     }
   }
+  // A new pod / building lights a layer that had no traffic: value planes with the GPUs they make room for.
+  if (buyBlocker(s, 'gpu') === null || buyBlocker(s, 'gpu') === 'Not enough money') {
+    for (const ly of UPPER_LAYERS) {
+      if (!visible(s, ly.item, cfg)) continue;
+      const blk = buyBlocker(s, ly.item);
+      if (blk && blk !== 'Not enough money') continue;
+      for (let k = 1; k <= 3; k++) {
+        const c = evalBundle(s, [...Array(k).fill(ly.item), 'gpu'], base, cfg);
+        if (c && c.value > 1e-9) out.push(c);
+      }
+    }
+  }
   // Topology is also worth it when ports are nearly exhausted for the stage.
-  if (UPGRADE_BY_ID.topology.unlocked(s) && level(s, 'topology') < 2 && level(s, portId) >= UPGRADE_BY_ID[portId].max(s)) {
+  if (canClimb && s.fabric.stage < 2 && level(s, portId) >= UPGRADE_BY_ID[portId].max(s)) {
     const c = evalBundle(s, ['topology', 'gpu'], base, cfg);
     if (c) out.push({ ...c, value: Math.max(c.value, 1e-6) });
   }
@@ -260,7 +293,8 @@ export function decide(
     const top = cands[0];
     const wait = (top.cost - money) / income;
     // A player saves longer for the fix the bottleneck note names.
-    const patience = top.ids.includes(namedFix(s) ?? '') ? 110 : 60;
+    // Saving for the next fabric stage is worth a few minutes: it makes GPUs ship ×10 per lot.
+    const patience = top.ids.includes('topology') && s.fabric.stage >= 2 ? 90 : top.ids.includes(namedFix(s) ?? '') ? 110 : 60;
     let pick: Candidate | undefined;
     if (top.cost <= money) pick = top;
     else if (wait > patience) {
@@ -365,7 +399,10 @@ export function runBot(opts: {
       if (!cfg.naive && canRebalance(s) && ((!autoOn && s.fabric.skew > cfg.rebalanceSkew) || s.elephant)) {
         rebalance(s, events);
       }
-      if (!cfg.naive && s.failure && K.failure.duration - s.failure.remaining >= cfg.replaceAfter) replaceSwitch(s, events);
+      if (!cfg.naive && s.failure) {
+        const full = (s.failure.level ?? 1) === 1 ? K.failure.duration : K.failure.cutDuration;
+        if (full - s.failure.remaining >= cfg.replaceAfter) replaceSwitch(s, events);
+      }
     }
 
     for (const e of events) {
@@ -384,7 +421,7 @@ export function runBot(opts: {
           break;
         }
         case 'stage':
-          log(`fabric stage → ${['top-of-rack', 'chassis', 'leaf-spine'][e.stage]}`);
+          log(`fabric stage → ${STAGES[e.stage].short} (${level(s, 'gpu')} GPUs)`);
           break;
         case 'elephantSpawn':
           if (!seen.has(`${run}:elephant`)) {
