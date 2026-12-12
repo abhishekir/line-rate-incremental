@@ -80,8 +80,8 @@ export const K = {
     /** Climbing to stage ≥ 3 costs this many GPU purchases. */
     stagePrice: 8,
     /** A pod / building / campus / … costs this many GPU purchases, × growth per one owned. */
-    groupPrice: 3,
-    groupGrowth: 1.3,
+    groupPrice: 2,
+    groupGrowth: 1.25,
     /** An upper-layer switch plane costs this many GPU purchases, × growth per one owned. */
     modulePrice: 1.5,
     moduleGrowth: 1.45,

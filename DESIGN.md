@@ -210,7 +210,7 @@ and each stage adds a switching layer on top of everything below it
 | 7 Planet (≈100M) | 16 | 20 | 5.12M | Continent (+10.24M) | Subsea cables | 100,000 |
 
 * **Climbing** costs 8 GPU lots and rounds ports up to whole groups. Up to 32
-  groups per stage. A group costs 3 lots × 1.3ⁿ; a plane costs 1.5 lots × 1.45ⁿ
+  groups per stage. A group costs 2 lots × 1.25ⁿ; a plane costs 1.5 lots × 1.45ⁿ
   (2 planes start installed, 12 max). Pricing in *lots* (the current price of
   the next GPU purchase × switch cost) keeps the fabric relevant whatever the
   GPU price has grown to.
@@ -500,6 +500,23 @@ five generations: scheduler < 150 s, gate 6 in 25–45 min, later generations
 network-bound (u past the knee, utilization < 95%, next ASIC > ×1.1) and never
 goes 2 minutes without a purchase. `tests/generations.test.ts` checks the gate
 moves every generation to 19 and that prices and rates stay finite to 40.
+
+**With scale tiers** (greedy, seed 1, `npx tsx src/sim/tune.ts 18`):
+
+| Gens | Stage reached | Run length | Cluster at refresh | Longest gap |
+| --- | --- | --- | --- | --- |
+| 1–3 | Leaf-spine | 36:59, 43:52, 33:23 | 421–536 GPUs | 59–78 s |
+| 4–6 | Pods (at 12:37 in gen 4) | 34:21, 25:12, 29:30 | 5.7k–6.7k | 56–95 s |
+| 7–9 | Campus | 25:19, 21:11, 27:25 | 68k–78k | 98–131 s |
+| 10–12 | Region | 27:39, 23:25, 21:33 | 760k–840k | 45–54 s |
+| 13–15 | Continent | 33:45, 27:35, 40:55 | 8.4M–9.2M | 46–68 s (186 s with nothing to buy right before gen 15's refresh) |
+| 16–18 | Planet | 29:18, 31:43, 30:04 | 91M–101M | 62–67 s |
+
+Once a generation can build a stage it already reached before, the bot climbs
+through the old ones in the first seconds (capabilities and money carry the
+early stages); the new stage arrives 0:44–5:41 into the run. The tables above
+this one were measured before scale tiers and are kept for the early-game
+milestones.
 
 Known limits: past generation 19 the tree has ended, so runs shrink (12:30,
 7:33, 5:34 for 20–22). Mid-run, the fabric can still have headroom for a while
