@@ -16,12 +16,13 @@ Retune, then run `npm run sim` to see the pacing.
 | `core/num.ts` | Number helpers. Resource math goes through `N.*` so a big-number library can replace plain doubles later. |
 | `core/formulas.ts` | Loss curve, congestion, geometric costs. |
 | `core/defs/generations.ts` | Generation names, mottos, per-generation optics and accelerator limits, refresh gates. |
+| `core/defs/designs.ts` | Switch ASIC designs offered at each tape-out and their rule changes (`designFx`). |
 | `core/derive.ts` | `derive(state)` → every rate the UI and bot show (throughput, utilization, income…). |
 | `core/tick.ts` | `step(state, dt)` mutates; `tick(state, dt)` is the pure wrapper. Both subdivide into ≤ 0.25 s substeps. |
 | `core/actions.ts` | Player actions: train step, buy, rebalance, serving split, refresh (prestige). |
 | `core/save.ts` | Versioned save envelope, migrations, export strings. |
 | `core/offline.ts` | Offline catch-up (same `step()`, 1 s chunks, 8 h cap). |
-| `src/sim/` | Greedy bot + `npm run sim` balance report. |
+| `src/sim/` | Greedy bot + `npm run sim` balance report (`--design ID` forces one design every refresh). |
 | `src/ui/` | DOM + canvas rendering of the state. `ui/themes.ts` holds one colour palette per generation. |
 
 Adding a later layer: add state fields (with defaults in `initialState`, so old
@@ -309,6 +310,52 @@ need. The bot finishes every generation at 80% GPU utilization (port load
 would make that same cluster train ×1.25 faster. The refresh card shows both
 numbers, or says when the network still has headroom and which GPUs to buy
 first.
+
+## Tape-out: one of three switch designs per refresh
+
+Before this, every generation was played the same way. Bot logs showed Gen 4
+and Gen 12 buying the same ~25 one-time upgrades in the same order, with GPUs
+taking 94–99% of the money. So each refresh now offers three designs
+(`core/defs/designs.ts`), and the one you tape out bends the rules for that one
+generation. The three offers come from a hash of (save seed, generation), so
+they are fixed per save: reloading doesn't reroll them. They never include the
+design you are running now. Gen 1 runs the reference design.
+
+| Design | Upside | Downside | How it changes play |
+| --- | --- | --- | --- |
+| Deep-buffer ASIC | knee +0.08, congestion ×0.5 | each switch moves ×0.5 the uplink bandwidth | buy more spines, run ports hotter |
+| Packet-spraying ASIC | no hash imbalance, no elephant flows | knee −0.08 | ECMP upgrades are worthless: skip them |
+| In-network reduction | training bytes/token ×0.65 | one optics tier fewer | skip optics: GPUs and the accelerator |
+| Merchant silicon | switches, ports and optics ×0.4 | no telemetry (no auto-rebalance, auto-split or ops agent); imbalance ×2 | re-hash and split elephants by hand |
+| Co-packaged optics | one optics tier more | a spine or fabric module fails every 2–4 min | watch the fabric; replace dark switches |
+| KV-cache pooling | serving batch ×2 | KV cache crosses the fabric (as if disaggregated) | serving fights training for the fabric |
+
+**Switch failures** (Co-packaged optics only). The first comes 2 min after the
+fabric has two or more spines/modules, then every 2–4 min. A failed switch
+takes `1/modules` of the uplink capacity offline. It is drawn red, and a
+"Replace" button appears under the fabric. The vendor replaces it
+automatically after 75 s.
+
+**Rebuild.** Upgrades from the previous generation's build (everything except
+optics, the accelerator and the scheduler) are kept as a blueprint. One button
+buys back the ones you can afford, cheapest first. It shows only when at least
+one is both unlocked and affordable. This replaces ~25 clicks a generation
+with one, so the remaining decisions are the design-specific ones.
+
+**Balance** (bot, each design forced for gens 2–8; run minutes; reference
+38 33 32 32 31 24 25):
+
+| Design | Range | Notes |
+| --- | --- | --- |
+| Deep-buffer | 40 → 27 | |
+| Packet-spraying | 39 → 27 | ends at 79% util |
+| KV pooling | 36 → 28 | |
+| Co-packaged optics | 35 → 25 | 100% util early: the network is never the limit |
+| Merchant | 35 → 22 | |
+| In-network reduction | 44 → 20 | slow early (fewer optics), fast late (traffic ×0.65 compounds with the accelerator) |
+
+None of the designs is a trap or a must-pick: every one stays within ~20% of
+the reference except In-network reduction late.
 
 ## Saves and offline
 

@@ -4,7 +4,8 @@ import type { Num } from '../num';
 import { N } from '../num';
 import type { GameState } from '../state';
 import { level } from '../state';
-import { accelName, maxAccel, maxLinkTier, tierLabel } from './generations';
+import { designFx, maxOpticsTier } from './designs';
+import { accelName, maxAccel, tierLabel } from './generations';
 
 export type Category = 'compute' | 'fabric' | 'efficiency' | 'serving' | 'automation';
 
@@ -23,6 +24,8 @@ export interface UpgradeDef {
   unlocked(s: GameState): boolean;
   /** Reason the purchase is blocked despite money, or null. */
   blocked?(s: GameState): string | null;
+  /** Price multiplier from this generation's ASIC design (applied to cost and bulk cost). */
+  costMult?(s: GameState): number;
   /** Geometric cost params for bulk buying repeatables. */
   geo?: { base: number; growth: number; index(s: GameState): number };
   onBuy?(s: GameState): void;
@@ -62,7 +65,7 @@ function tier(
     name: (s) => spec.names[Math.min(level(s, id), spec.names.length - 1)],
     desc: (s) => spec.descs[Math.min(level(s, id), spec.descs.length - 1)],
     max: () => spec.names.length,
-    cost: (s) => N.of(spec.costs[Math.min(level(s, id), spec.costs.length - 1)]),
+    cost: (s) => N.of(spec.costs[Math.min(level(s, id), spec.costs.length - 1)] * (extra.costMult?.(s) ?? 1)),
     unlocked,
     hideWhenMaxed: true,
     ...extra,
@@ -82,9 +85,11 @@ function repeat(
     index?: (s: GameState) => number;
     blocked?: (s: GameState) => string | null;
     onBuy?: (s: GameState) => void;
+    costMult?: (s: GameState) => number;
   },
 ): UpgradeDef {
   const index = opts.index ?? ((s: GameState) => level(s, id));
+  const mult = opts.costMult;
   return {
     id,
     category,
@@ -92,7 +97,8 @@ function repeat(
     name: () => name,
     desc,
     max: opts.max,
-    cost: (s) => geoCost(base, growth, index(s)),
+    cost: (s) => (mult ? N.mul(geoCost(base, growth, index(s)), mult(s)) : geoCost(base, growth, index(s))),
+    costMult: mult,
     unlocked: opts.unlocked,
     blocked: opts.blocked,
     geo: { base, growth, index },
@@ -101,6 +107,9 @@ function repeat(
 }
 
 const stageIs = (st: number) => (s: GameState) => s.fabric.stage === st;
+/** Switches and ports: merchant silicon makes them cheap. */
+const switchCost = (s: GameState) => designFx(s).fabricCostMult ?? 1;
+const opticsCost = (s: GameState) => switchCost(s) * (designFx(s).opticsCostMult ?? 1);
 
 /** GPU ports plus the uplinks of line cards / leaves that have GPUs. */
 export function fabricLinks(s: GameState): number {
@@ -192,6 +201,7 @@ export const UPGRADES: UpgradeDef[] = [
     {
       unlocked: stageIs(0),
       max: () => portStageMax(0),
+      costMult: switchCost,
     },
   ),
   repeat(
@@ -204,6 +214,7 @@ export const UPGRADES: UpgradeDef[] = [
     {
       unlocked: stageIs(1),
       max: () => portStageMax(1),
+      costMult: switchCost,
     },
   ),
   repeat(
@@ -216,6 +227,7 @@ export const UPGRADES: UpgradeDef[] = [
     {
       unlocked: stageIs(2),
       max: () => portStageMax(2),
+      costMult: switchCost,
     },
   ),
   repeat(
@@ -225,7 +237,7 @@ export const UPGRADES: UpgradeDef[] = [
     (s) => moduleDesc(s, 1),
     1500,
     1.6,
-    { unlocked: stageIs(1), max: () => K.fabric[1].maxModules - K.fabric[1].startModules },
+    { unlocked: stageIs(1), max: () => K.fabric[1].maxModules - K.fabric[1].startModules, costMult: switchCost },
   ),
   repeat(
     'spine',
@@ -234,7 +246,7 @@ export const UPGRADES: UpgradeDef[] = [
     (s) => moduleDesc(s, 2),
     1.5e4,
     2.1,
-    { unlocked: stageIs(2), max: () => K.fabric[2].maxModules - K.fabric[2].startModules },
+    { unlocked: stageIs(2), max: () => K.fabric[2].maxModules - K.fabric[2].startModules, costMult: switchCost },
   ),
   tier(
     'topology',
@@ -251,6 +263,7 @@ export const UPGRADES: UpgradeDef[] = [
       (s.fabric.stage === 0 && s.fabric.ports >= K.ports[0].max - 2) ||
       (s.fabric.stage === 1 && s.fabric.ports >= K.ports[1].max - 32),
     {
+      costMult: switchCost,
       onBuy: (s) => {
         const st = (s.fabric.stage + 1) as 1 | 2;
         const f = K.fabric[st];
@@ -272,8 +285,9 @@ export const UPGRADES: UpgradeDef[] = [
     name: (s) => `${tierLabel(level(s, 'optics') + 1)} optics`,
     desc: (s) =>
       `Re-cable all ${Math.max(8, fabricLinks(s))} links: ${tierLabel(level(s, 'optics'))} → ${tierLabel(level(s, 'optics') + 1)}. Priced per link.`,
-    max: (s) => maxLinkTier(s.prestige.generation),
-    cost: (s) => N.of((K.opticsPerLink[level(s, 'optics')] ?? Infinity) * Math.max(8, fabricLinks(s))),
+    max: (s) => maxOpticsTier(s),
+    cost: (s) => N.of((K.opticsPerLink[level(s, 'optics')] ?? Infinity) * Math.max(8, fabricLinks(s)) * opticsCost(s)),
+    costMult: opticsCost,
     unlocked: (s) => level(s, 'gpu') >= 2 || level(s, 'optics') > 0,
     hideWhenMaxed: true,
   },

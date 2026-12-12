@@ -1,4 +1,5 @@
-import { buy, rebalance, scheduleElephant, splitElephant } from './actions';
+import { buy, rebalance, replaceSwitch, scheduleElephant, scheduleFailure, splitElephant } from './actions';
+import { designFx } from './defs/designs';
 import { K } from './constants';
 import { derive } from './derive';
 import { UPGRADE_BY_ID } from './defs/upgrades';
@@ -39,11 +40,12 @@ function substep(s: GameState, dt: number, events?: EventSink): void {
   s.totalTime += dt;
   const f = s.fabric;
 
+  const fx = designFx(s);
   // --- ECMP skew drift & rebalancing ---
   if (f.stage >= 1) {
     f.skew = Math.min(1, f.skew + K.skewDriftPerSec * dt);
     f.rebalanceCooldown = Math.max(0, f.rebalanceCooldown - dt);
-    if (level(s, 'autoRebalance') > 0 && s.toggles.autoRebalance) {
+    if (level(s, 'autoRebalance') > 0 && s.toggles.autoRebalance && !fx.noTelemetry) {
       f.autoRebalanceTimer += dt;
       if (f.autoRebalanceTimer >= K.autoRebalanceInterval) {
         f.autoRebalanceTimer -= K.autoRebalanceInterval;
@@ -52,8 +54,9 @@ function substep(s: GameState, dt: number, events?: EventSink): void {
     }
   }
 
-  // --- Elephant flows ---
+  // --- Elephant flows, switch failures ---
   updateElephant(s, dt, events);
+  updateFailure(s, dt, events);
 
   // --- Launch hype decays ---
   if (s.hype > 0) {
@@ -82,7 +85,7 @@ function substep(s: GameState, dt: number, events?: EventSink): void {
   checkCapabilities(s, events);
 
   // --- Ops agent ---
-  if (level(s, 'opsAgent') > 0 && s.toggles.opsAgent) {
+  if (level(s, 'opsAgent') > 0 && s.toggles.opsAgent && !fx.noTelemetry) {
     s.opsTimer += dt;
     if (s.opsTimer >= 1) {
       s.opsTimer -= 1;
@@ -94,13 +97,30 @@ function substep(s: GameState, dt: number, events?: EventSink): void {
   recordLoss(s, d.loss);
 }
 
+function updateFailure(s: GameState, dt: number, events?: EventSink): void {
+  if (s.fabric.stage < 1 || !designFx(s).failures) return;
+  if (s.nextFailureAt < 0) scheduleFailure(s, true);
+  if (s.failure) {
+    s.failure.remaining -= dt;
+    if (s.failure.remaining <= 0) replaceSwitch(s, events, false);
+  } else if (s.time >= s.nextFailureAt && s.fabric.modules >= 2) {
+    const module = Math.floor(nextRandom(s) * s.fabric.modules);
+    s.failure = { module, remaining: K.failure.duration };
+    emit(events, { type: 'switchFailed', module });
+  }
+}
+
 function updateElephant(s: GameState, dt: number, events?: EventSink): void {
   if (s.fabric.stage < 1) return;
+  if (designFx(s).elephants === false) {
+    s.elephant = null;
+    return;
+  }
   if (s.nextElephantAt < 0) scheduleElephant(s, true);
   const e = s.elephant;
   if (e) {
     e.remaining -= dt;
-    if (level(s, 'autoRebalance') > 0 && s.toggles.autoRebalance) {
+    if (level(s, 'autoRebalance') > 0 && s.toggles.autoRebalance && !designFx(s).noTelemetry) {
       s.elephantSplitTimer += dt;
       if (s.elephantSplitTimer >= K.elephant.autoSplitInterval) {
         s.elephantSplitTimer -= K.elephant.autoSplitInterval;

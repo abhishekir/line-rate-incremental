@@ -5,8 +5,9 @@
 import { K } from './constants';
 import { derive } from './derive';
 import { CAPABILITIES } from './defs/capabilities';
+import { designFx, designOffers, DESIGN_BY_ID } from './defs/designs';
 import { gateCaps, maxLinkTier, startAccel, startLinkTier } from './defs/generations';
-import { PURCHASE_EFFECTS, UPGRADE_BY_ID, type UpgradeDef } from './defs/upgrades';
+import { PURCHASE_EFFECTS, UPGRADE_BY_ID, UPGRADES, type UpgradeDef } from './defs/upgrades';
 import { emit, type EventSink } from './events';
 import { geoCostBulk, geoMaxAffordable, lossAt } from './formulas';
 import type { Num } from './num';
@@ -54,7 +55,8 @@ export function maxBuyable(s: GameState, id: string): number {
   if (!def || !def.unlocked(s)) return 0;
   if (def.kind === 'tier') return canBuy(s, id) ? 1 : 0;
   const g = def.geo!;
-  let n = geoMaxAffordable(g.base, g.growth, g.index(s), s.money);
+  const mult = def.costMult?.(s) ?? 1;
+  let n = geoMaxAffordable(g.base, g.growth, g.index(s), N.mul(s.money, 1 / mult));
   if (id === 'gpu') n = Math.min(n, s.fabric.ports - level(s, 'gpu'));
   else n = Math.min(n, def.max(s) - level(s, id));
   return Math.max(0, n);
@@ -63,7 +65,7 @@ export function maxBuyable(s: GameState, id: string): number {
 export function bulkCost(s: GameState, id: string, count: number): Num {
   const def = UPGRADE_BY_ID[id];
   if (def.kind === 'tier' || !def.geo) return def.cost(s);
-  return geoCostBulk(def.geo.base, def.geo.growth, def.geo.index(s), count);
+  return N.mul(geoCostBulk(def.geo.base, def.geo.growth, def.geo.index(s), count), def.costMult?.(s) ?? 1);
 }
 
 /** Buy up to `count` of an upgrade. Returns how many were bought. */
@@ -81,6 +83,7 @@ export function buy(s: GameState, id: string, count = 1, events?: EventSink): nu
     if (s.fabric.stage !== stageBefore) {
       emit(events, { type: 'stage', stage: s.fabric.stage });
       scheduleElephant(s, true);
+      scheduleFailure(s, true);
     }
     bought++;
   }
@@ -143,6 +146,56 @@ export function scheduleElephant(s: GameState, first: boolean): void {
   s.nextElephantAt = s.time + (first ? E.firstDelay : E.minGap + nextRandom(s) * E.gapJitter);
 }
 
+/** Co-packaged optics: when the next laser failure takes a spine dark. */
+export function scheduleFailure(s: GameState, first: boolean): void {
+  if (s.fabric.stage < 1 || !designFx(s).failures) {
+    s.nextFailureAt = -1;
+    return;
+  }
+  const F = K.failure;
+  s.nextFailureAt = s.time + (first ? F.firstDelay : F.minGap + nextRandom(s) * F.gapJitter);
+}
+
+/** Swap the failed spine / fabric module now. */
+export function replaceSwitch(s: GameState, events?: EventSink, manual = true): boolean {
+  if (!s.failure) return false;
+  s.failure = null;
+  emit(events, { type: 'switchReplaced', manual });
+  scheduleFailure(s, false);
+  return true;
+}
+
+/** One-time upgrades owned at the last refresh that this build hasn't bought back yet. */
+export function rebuildPending(s: GameState): string[] {
+  return Object.keys(s.prestige.blueprint).filter((id) => UPGRADE_BY_ID[id] && level(s, id) < s.prestige.blueprint[id]);
+}
+
+/** What "Rebuild" would buy right now: affordable together, cheapest first. */
+export function rebuildPlan(s: GameState): { ids: string[]; cost: number } {
+  const t = cloneState(s);
+  const ids: string[] = [];
+  let cost = 0;
+  for (let guard = 0; guard < 100; guard++) {
+    const next = rebuildPending(t)
+      .filter((id) => canBuy(t, id))
+      .sort((a, b) => N.toNumber(UPGRADE_BY_ID[a].cost(t)) - N.toNumber(UPGRADE_BY_ID[b].cost(t)))[0];
+    if (!next) break;
+    cost += N.toNumber(UPGRADE_BY_ID[next].cost(t));
+    buy(t, next);
+    ids.push(next);
+  }
+  return { ids, cost };
+}
+
+/** Buy back last generation's one-time upgrades, cheapest first, as money allows. */
+export function rebuild(s: GameState, events?: EventSink): number {
+  const { ids } = rebuildPlan(s);
+  let n = 0;
+  for (const id of ids) n += buy(s, id, 1, events);
+  if (n > 0) emit(events, { type: 'rebuild', count: n });
+  return n;
+}
+
 export function setToggle(s: GameState, key: keyof GameState['toggles'], on: boolean): void {
   s.toggles[key] = on;
 }
@@ -192,22 +245,44 @@ export function refreshHardwareGain(s: GameState): number {
   return b > 0 ? N.toNumber(after.throughput) / b : 1;
 }
 
-/** Next switch ASIC: reset the build, carry algorithmic efficiency, unlock the next port speed and accelerator. */
-export function prestige(s: GameState, events?: EventSink): GameState {
+/** Upgrades whose levels "Rebuild" restores: one-time tiers, not the generation's hardware. */
+const BLUEPRINT_SKIP = new Set(['optics', 'accel', 'scheduler']);
+
+/**
+ * Next switch ASIC: reset the build, carry algorithmic efficiency, unlock the
+ * next port speed and accelerator. `designId` picks one of the offered designs
+ * (default: the first offer).
+ */
+export function prestige(s: GameState, events?: EventSink, designId?: string | null): GameState {
   if (!canPrestige(s)) return s;
+  const offers = designOffers(s);
+  // null: the reference design (no twist), used by the balance sim.
+  const design = designId === null ? null : designId && DESIGN_BY_ID[designId] ? designId : (offers[0]?.id ?? null);
   const mult = prestigeGain(s);
   const gen = s.prestige.generation + 1;
   const fresh = initialState(s.rng);
   fresh.totalTime = s.totalTime;
   fresh.rng = s.rng;
   fresh.lifetimeTokens = s.lifetimeTokens;
+  const blueprint: Record<string, number> = {};
+  for (const u of UPGRADES) if (u.kind === 'tier' && !BLUEPRINT_SKIP.has(u.id) && level(s, u.id) > 0) blueprint[u.id] = level(s, u.id);
   fresh.prestige = {
     generation: gen,
     multiplier: mult,
     history: [
       ...s.prestige.history,
-      { gen: s.prestige.generation, time: s.time, caps: s.caps, loss: lossAt(s.tokens), gainedMult: mult },
+      {
+        gen: s.prestige.generation,
+        design: s.prestige.design,
+        time: s.time,
+        caps: s.caps,
+        loss: lossAt(s.tokens),
+        gainedMult: mult,
+      },
     ],
+    design,
+    seed: s.prestige.seed,
+    blueprint,
   };
   fresh.levels.optics = startLinkTier(gen);
   fresh.levels.accel = startAccel(gen);
@@ -216,6 +291,6 @@ export function prestige(s: GameState, events?: EventSink): GameState {
   fresh.stats = { ...s.stats, bestTokens: N.max(s.stats.bestTokens, s.tokens) };
   // The scheduler is burned into firmware: later generations start automated.
   fresh.levels.scheduler = 1;
-  emit(events, { type: 'prestige', generation: gen, multiplier: mult });
+  emit(events, { type: 'prestige', generation: gen, multiplier: mult, design });
   return fresh;
 }

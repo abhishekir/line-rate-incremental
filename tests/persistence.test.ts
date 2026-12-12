@@ -180,14 +180,16 @@ describe('manual training and prestige', () => {
     s.caps = 6;
     s.revealed['gpu'] = true;
     expect(canPrestige(s)).toBe(true);
-    const p = prestige(s);
+    const p = prestige(s, undefined, null);
     expect(p.prestige.generation).toBe(2);
     expect(p.prestige.multiplier).toBe(K.prestige.algoGain);
     expect(maxLinkTier(2)).toBe(maxLinkTier(1) + 1);
     expect(UPGRADE_BY_ID.optics.max(p)).toBe(maxLinkTier(2));
     expect(maxAccel(2)).toBe(1);
     expect(level(p, 'accel')).toBe(0);
-    expect(p.prestige.history).toEqual([{ gen: 1, time: s.time, caps: 6, loss: lossAt(s.tokens), gainedMult: K.prestige.algoGain }]);
+    expect(p.prestige.history).toEqual([
+      { gen: 1, design: null, time: s.time, caps: 6, loss: lossAt(s.tokens), gainedMult: K.prestige.algoGain },
+    ]);
     expect(N.toNumber(p.tokens)).toBe(0);
     expect(level(p, 'gpu')).toBe(1);
     expect(p.fabric.stage).toBe(0);

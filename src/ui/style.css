@@ -975,3 +975,72 @@ input[type='range'] {
 .away-grid .v {
   font-family: var(--mono);
 }
+
+/* ---------- Tape-out choice ---------- */
+.modal.wide {
+  width: min(860px, 94vw);
+}
+.design-h {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 14px 0 8px;
+  font-weight: 500;
+}
+.design-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.design-card {
+  text-align: left;
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  padding: 12px;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.design-card:hover {
+  border-color: var(--accent-dim);
+}
+.design-card.picked {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+.design-card .dn {
+  font-weight: 600;
+  font-size: 15px;
+}
+.design-card .dp {
+  font-size: 12px;
+  color: var(--muted);
+}
+.design-card .up {
+  font-size: 12.5px;
+  color: #39d98a;
+}
+.design-card .down {
+  font-size: 12.5px;
+  color: #ff8a7a;
+}
+.design-card .play {
+  font-size: 12px;
+  color: var(--accent);
+  margin-top: auto;
+}
+.failure-alert {
+  animation: pulse-border 1s infinite;
+}
+.toggle.dead {
+  opacity: 0.5;
+}
+.rebuild {
+  width: 100%;
+  margin: 0 0 10px;
+  font-size: 13px;
+}

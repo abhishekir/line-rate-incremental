@@ -84,6 +84,14 @@ export const K = {
     bountySeconds: 45,
     autoSplitInterval: 8,
   },
+  /** Co-packaged optics: a laser failure takes a spine / fabric module dark. */
+  failure: {
+    firstDelay: 120,
+    minGap: 120,
+    gapJitter: 120,
+    /** Seconds until the vendor swaps it if nobody does. */
+    duration: 75,
+  },
 
   // ---- Economy ----
   startMoney: 15,

@@ -7,7 +7,10 @@ export type GameEvent =
   | { type: 'rebalance'; auto: boolean }
   | { type: 'stage'; stage: number }
   | { type: 'reveal'; key: string }
-  | { type: 'prestige'; generation: number; multiplier: number };
+  | { type: 'prestige'; generation: number; multiplier: number; design: string | null }
+  | { type: 'switchFailed'; module: number }
+  | { type: 'switchReplaced'; manual: boolean }
+  | { type: 'rebuild'; count: number };
 
 export type EventSink = GameEvent[] | undefined;
 

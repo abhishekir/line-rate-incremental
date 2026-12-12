@@ -1,4 +1,5 @@
 import { K } from './constants';
+import { designFx } from './defs/designs';
 import { CAPABILITIES } from './defs/capabilities';
 import { FX } from './defs/upgrades';
 import { congestionFactor, lossAt, optimalUtilization } from './formulas';
@@ -70,6 +71,8 @@ export interface Derived {
   batch: number;
   /** batch / (batch + batchHalf): decode is memory-bound at small batch. */
   servingEff: number;
+  /** Serving ships KV cache over the backend (disaggregated, or a KV-pooling ASIC). */
+  kvOnFabric: boolean;
   disagg: boolean;
   /** Tokens/s one serving GPU can produce. */
   servePerGpu: number;
@@ -113,7 +116,8 @@ export function servingBatch(s: GameState): number {
     FX.kvcache[level(s, 'kvcache')] *
     FX.hbm[level(s, 'hbm')] *
     FX.kvoffload[level(s, 'kvoffload')] *
-    Math.pow(K.prestige.hbmGain, level(s, 'accel'))
+    Math.pow(K.prestige.hbmGain, level(s, 'accel')) *
+    (designFx(s).batchMult ?? 1)
   );
 }
 
@@ -132,21 +136,26 @@ export function derive(s: GameState): Derived {
   const linkSpeed = K.linkSpeeds[level(s, 'optics')];
   const linkCap = linkSpeed * K.tokensPerGbps * FX.comm[level(s, 'comm')];
 
+  const fx = designFx(s);
   const stage = s.fabric.stage;
   let imbalance = 0;
   if (stage >= 1) {
-    imbalance = K.hashImbalance[level(s, 'hashing')] * (1 + s.fabric.skew);
+    imbalance = K.hashImbalance[level(s, 'hashing')] * (1 + s.fabric.skew) * (fx.imbalanceMult ?? 1);
     if (s.elephant) imbalance += s.elephant.strength;
   }
-  const knee = K.congestionKnee[level(s, 'buffers')];
-  const ck = K.congestionK[level(s, 'ecn')];
+  const knee = Math.min(0.97, K.congestionKnee[level(s, 'buffers')] + (fx.kneeAdd ?? 0));
+  const ck = K.congestionK[level(s, 'ecn')] * (fx.ckMult ?? 1);
 
   // ---- Serving GPU rate (memory-bound decode) ----
   const batch = servingUnlocked ? servingBatch(s) : 0;
   const servingEff = batch / (batch + K.serving.batchHalf);
   const disagg = level(s, 'disagg') > 0;
+  // KV-cache pooling ships KV over the backend even without disaggregation.
+  const kvOnFabric = disagg || !!fx.kvPool;
   const decodePerGpu = gpuRate * servingEff * (disagg ? K.serving.disagg.gain : 1);
-  const kvLoadPerServer = disagg ? decodePerGpu * K.serving.disagg.kvTraffic : 0;
+  const kvLoadPerServer = kvOnFabric ? decodePerGpu * K.serving.disagg.kvTraffic : 0;
+  // Gradient traffic per training GPU (in-network reduction halves it).
+  const gradLoad = gpuRate * (fx.trainTrafficMult ?? 1);
 
   // ---- Network ----
   // Every GPU port runs at its own load; uplinks of a line card / leaf carry
@@ -154,8 +163,8 @@ export function derive(s: GameState): Derived {
   // applies on each, so the fullest switch is the hottest. Empty switches'
   // uplinks are dark: they add nothing.
   const fab = K.fabric[stage];
-  const fabricLoadPerGpu = (1 - share) * gpuRate + share * kvLoadPerServer;
-  const uPort = Math.max(nTrain > 0 ? gpuRate : 0, nServe > 0 ? kvLoadPerServer : 0) / linkCap;
+  const fabricLoadPerGpu = (1 - share) * gradLoad + share * kvLoadPerServer;
+  const uPort = Math.max(nTrain > 0 ? gradLoad : 0, nServe > 0 ? kvLoadPerServer : 0) / linkCap;
   let uFabric = 0;
   let uplinksPerSwitch = 0;
   let oversub = 0;
@@ -163,11 +172,13 @@ export function derive(s: GameState): Derived {
   let switchUplinkCap = 0;
   let litSwitches = 1;
   if (stage >= 1) {
-    uplinksPerSwitch = s.fabric.modules * fab.linksPerSwitch;
+    // A failed spine / fabric module takes its links dark.
+    const liveModules = Math.max(0, s.fabric.modules - (s.failure ? 1 : 0));
+    uplinksPerSwitch = liveModules * fab.linksPerSwitch;
     oversub = uplinksPerSwitch > 0 ? fab.portsPerSwitch / uplinksPerSwitch : Infinity;
     litSwitches = Math.ceil(gpus / fab.portsPerSwitch);
     hotSwitchLoad = Math.min(gpus, fab.portsPerSwitch) * fabricLoadPerGpu;
-    switchUplinkCap = uplinksPerSwitch * linkCap;
+    switchUplinkCap = uplinksPerSwitch * linkCap * (fx.uplinkMult ?? 1);
     const effCap = switchUplinkCap / (1 + imbalance);
     uFabric = hotSwitchLoad <= 0 ? 0 : effCap > 0 ? hotSwitchLoad / effCap : Infinity;
   }
@@ -192,7 +203,7 @@ export function derive(s: GameState): Derived {
 
   // ---- Serving revenue ----
   // KV transfers over a congested fabric delay first tokens: serving slows with it.
-  const servePerGpu = decodePerGpu * (disagg ? delivered : 1);
+  const servePerGpu = decodePerGpu * (kvOnFabric ? delivered : 1);
   const servingCap = nServe * servePerGpu;
   const userDemand = servingUnlocked
     ? K.serving.demand.d0 *
@@ -246,6 +257,7 @@ export function derive(s: GameState): Derived {
     batch,
     servingEff,
     disagg,
+    kvOnFabric,
     servePerGpu,
     servingCapacity: N.of(servingCap),
     servingDemand: N.of(userDemand),
