@@ -2,6 +2,13 @@
  * Every balance constant lives here. DESIGN.md documents what each one does.
  * Tune with `npm run sim`.
  */
+/** Extends a hand-tuned list geometrically so late generations never run off its end. */
+function extend(base: number[], ratio: number, length: number): number[] {
+  const out = [...base];
+  while (out.length < length) out.push(out[out.length - 1] * ratio);
+  return out;
+}
+
 export const K = {
   // ---- Scaling law: L(T) = Linf + A * (1 + T/T0)^-alpha ----
   loss: { Linf: 1.7, A: 9.3, T0: 1700, alpha: 0.15 },
@@ -21,12 +28,12 @@ export const K = {
    * Link speeds (Gbps) by optics tier. Generation 1's switch drives up to 25G;
    * every switch-ASIC refresh adds the next tier (×2 per port).
    */
-  linkSpeeds: [10, 25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600],
+  linkSpeeds: extend([10, 25, 50, 100, 200, 400, 800, 1600], 2, 48),
   /**
    * Optics refresh cost per link (GPU ports + lit uplinks), indexed by the
    * current tier. Re-cabling a big cluster costs more: upgrade before you scale out.
    */
-  opticsPerLink: [50, 2e4, 2e6, 2e7, 2e8, 2e9, 2e10, 2e11, 2e12, 2e13, 2e14],
+  opticsPerLink: extend([50, 2e4, 2e6, 2e7, 2e8, 2e9, 2e10], 5, 47),
   /** Highest optics tier reachable in generation 1. */
   baseMaxLinkTier: 1,
   /** Training tokens/s one Gbps of link carries (gradient traffic per token). */
@@ -121,7 +128,7 @@ export const K = {
     computeGain: 2,
     hbmGain: 1.5,
     /** Swapping the fleet to the next accelerator: cost per GPU, by current accelerator level. */
-    accelPerGpu: [1e5, 1e7, 6e7, 4e8, 3e9, 2e10, 1.5e11, 1e12, 7e12, 5e13, 3.5e14],
+    accelPerGpu: extend([1e5, 1e7, 6e7, 4e8, 3e9, 2e10], 5, 47),
     /** Optics tiers a build climbs per generation (start = top − this). */
     tiersPerRun: 2,
   },

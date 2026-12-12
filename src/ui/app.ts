@@ -21,9 +21,11 @@ import {
   gateCapability,
   generationMotto,
   generationName,
+  linkLabel,
   generationSummary,
   maxAccel,
   maxLinkTier,
+  frontierBonus,
   refreshGainFactor,
   refreshHardwareGain,
   startLinkTier,
@@ -60,6 +62,9 @@ const params = new URLSearchParams(location.search);
 /** Dev/testing aid: ?speed=10 runs the sim 10× faster. */
 const SPEED = Math.max(0.1, Math.min(1000, Number(params.get('speed') ?? 1) || 1));
 
+/** Loss with enough digits to tell late capabilities (thresholds near L∞) apart. */
+const lossStr = (L: number) => L.toFixed(L < 1.9 ? 4 : 3);
+
 export class App {
   s: GameState;
   private d!: Derived;
@@ -68,6 +73,8 @@ export class App {
   private lastSave = Date.now();
   private clickPulse = 0;
   private genPopOpen = false;
+  /** Show every reached capability instead of only the latest few. */
+  private capsExpanded = false;
   private genPopAt = 0;
   private themeGen = -1;
   private fabric!: FabricView;
@@ -318,7 +325,7 @@ export class App {
       ),
       (E.prestigeCta = h('button.btn.primary.hidden', { onclick: () => this.confirmPrestige(), title: 'Refresh: tape out the next switch ASIC' })),
       E.saveInd,
-      h('button.icon-btn', { onclick: () => this.showSettings(), title: 'Save, export, import' }, '⚙ Save'),
+      h('button.icon-btn', { onclick: () => this.showSettings(), title: 'Save, export, import, reset progress' }, '⚙ Menu'),
     );
 
     // ---- Model column
@@ -456,7 +463,7 @@ export class App {
     }
     if (this.genPopOpen && now - this.genPopAt > 500) this.renderGenPop();
     setText(E.tokens, fmt(s.tokens));
-    setText(E.loss, d.loss.toFixed(3));
+    setText(E.loss, lossStr(d.loss));
     setText(E.money, money(s.money));
     setText(E.income, money(d.income) + '/s');
     const effRate = sched ? d.throughput : N.of(0);
@@ -471,7 +478,7 @@ export class App {
     reveal(E.sched, sched);
     setText(E.trainSub, `+${fmt(N.mul(d.throughput, K.clickSeconds))} tokens per step · Space`);
     setText(E.schedText, `Scheduler running · ${fmt(d.throughput)} tokens/s`);
-    setText(E.lossAside, `L = ${d.loss.toFixed(3)}`);
+    setText(E.lossAside, `L = ${lossStr(d.loss)}`);
     drawLossChart(E.lossCanvas as HTMLCanvasElement, s);
 
     this.updateCaps(s, d);
@@ -559,9 +566,22 @@ export class App {
     const E = this.el;
     const items: HTMLElement[] = [];
     const gate = gateCaps(s.prestige.generation) - 1;
+    // Long trees: fold all but the latest few reached capabilities into one row.
+    const folded = this.capsExpanded ? 0 : Math.max(0, s.caps - 4);
+    if (folded > 0)
+      items.push(
+        h(
+          'li.gap.fold',
+          { title: CAPABILITIES.slice(0, folded).map((c) => c.name).join(', '), onclick: () => this.toggleCaps() },
+          `✓ ${folded} earlier capabilities · show`,
+        ),
+      );
+    else if (this.capsExpanded && s.caps > 4)
+      items.push(h('li.gap.fold', { onclick: () => this.toggleCaps() }, 'hide earlier capabilities'));
     CAPABILITIES.forEach((c, i) => {
       const done = i < s.caps;
       const next = i === s.caps;
+      if (i < folded) return;
       // Show what's done, the next one, and the one this generation must reach.
       if (i > s.caps + 1 && i !== gate) return;
       if (i === gate && i > s.caps + 2) items.push(h('li.gap', {}, '⋯'));
@@ -577,14 +597,15 @@ export class App {
         ),
       );
     });
-    const sig = `${s.caps}|${s.prestige.generation}`;
+    const sig = `${s.caps}|${s.prestige.generation}|${this.capsExpanded}`;
     if (E.caps.dataset.sig !== sig) {
       E.caps.replaceChildren(...items);
       E.caps.dataset.sig = sig;
     }
     const nextCap = CAPABILITIES[s.caps];
     setHidden(E.capProgress, !nextCap);
-    setHidden(E.capEta, !nextCap);
+    if (!nextCap)
+      setText(E.capEta, `End of the capability tree. Every refresh from here needs ${CAPABILITIES[CAPABILITIES.length - 1].name}.`);
     if (nextCap) {
       const prevT = s.caps > 0 ? N.toNumber(tokensForLoss(CAPABILITIES[s.caps - 1].threshold)) : 0;
       const nextT = N.toNumber(tokensForLoss(nextCap.threshold));
@@ -602,6 +623,11 @@ export class App {
           : `${fmt(left)} tokens to go`,
       );
     }
+  }
+
+  private toggleCaps(): void {
+    this.capsExpanded = !this.capsExpanded;
+    this.updateCaps(this.s, this.d);
   }
 
   private updateFabricPanel(s: GameState, d: Derived): void {
@@ -637,7 +663,7 @@ export class App {
     else if (d.bottleneck === 'ports') {
       const fix = priced('optics');
       note =
-        `Network-bound at the GPU ports: each ${d.linkSpeed}G link is ${pct(d.uPort)} loaded. ` +
+        `Network-bound at the GPU ports: each ${linkLabel(d.linkSpeed)} link is ${pct(d.uPort)} loaded. ` +
         (fix ? `${fix} would fix it; ` : '') +
         'gradient bucketing and compression help too.';
     } else {
@@ -735,9 +761,9 @@ export class App {
           'li',
           {},
           `Algorithmic efficiency ×${fmt(refreshGainFactor(s))} this refresh (×${K.prestige.algoGain}, ×${K.prestige.pastGate} per capability past ${gate.name}` +
-            `${CAPABILITIES.slice(0, s.caps).some((c) => c.refreshBonus) ? ', plus capability bonuses' : ''}). It speeds training only.`,
+            `${frontierBonus(s) > 1 ? `, ×${fmt(frontierBonus(s))} from frontier capabilities` : ''}). It speeds training only.`,
         ),
-        h('li', {}, `Builds start at ${tierLabel(startLinkTier(g + 1))} with ${accelName(maxAccel(g))}s; the next refresh needs ${gateCapability(g + 1).name}.`),
+        h('li', {}, `Builds start at ${tierLabel(startLinkTier(g + 1))} with ${accelName(maxAccel(g))}s; the next refresh needs ${gateCapability(g + 1).name}${gateCaps(g + 1) === gateCaps(g) ? ' again (the end of the tree)' : ''}.`),
         h('li', {}, 'Keeps: algorithmic efficiency, scheduler firmware, everything you discovered'),
         h('li', {}, 'Resets: GPUs, fabric, money, tokens, upgrades, capabilities'),
       ),
@@ -759,7 +785,7 @@ export class App {
       const stats =
         r.time === null
           ? 'Played before generation records were kept.'
-          : `${duration(r.time)} · reached ${r.caps ? CAPABILITIES[r.caps - 1].name : 'nothing'} · loss ${r.loss?.toFixed(2)} · left with ×${fmt(r.gainedMult ?? 1)} efficiency`;
+          : `${duration(r.time)} · reached ${r.caps ? CAPABILITIES[r.caps - 1].name : 'nothing'} · loss ${r.loss == null ? '?' : lossStr(r.loss)} · left with ×${fmt(r.gainedMult ?? 1)} efficiency`;
       return h(
         'li',
         {},
@@ -779,7 +805,7 @@ export class App {
         ...row('Accelerator', `${accelName(level(s, 'accel'))}${level(s, 'accel') < maxAccel(g) ? ` → ${accelName(maxAccel(g))} available` : ''}`),
         ...row('Algorithmic eff.', `×${fmt(s.prestige.multiplier)}`),
         ...row('Refresh at', `${gate.name} (L ≤ ${gate.threshold})${s.caps >= gateCaps(g) ? ' ✓' : ''}`),
-        ...row('This build', `${duration(s.time)} · loss ${this.d.loss.toFixed(2)} · ${s.caps} capabilities`),
+        ...row('This build', `${duration(s.time)} · loss ${lossStr(this.d.loss)} · ${s.caps} capabilities`),
       ),
       past.length ? h('h4', {}, 'Previous generations') : h('div.motto', {}, 'Your first build. Earlier generations will be listed here.'),
       past.length ? h('ol', {}, ...past) : '',
@@ -791,10 +817,18 @@ export class App {
   private modal(title: string, ...body: (Node | string)[]): { close: () => void; box: HTMLElement } {
     const box = h('div.modal', {}, h('h2', {}, title), ...body);
     const back = h('div.modal-back', {}, box);
-    const close = () => back.remove();
+    const onKey = (e: KeyboardEvent) => {
+      const all = document.querySelectorAll('.modal-back');
+      if (e.key === 'Escape' && all[all.length - 1] === back) close();
+    };
+    const close = () => {
+      back.remove();
+      document.removeEventListener('keydown', onKey);
+    };
     back.addEventListener('click', (e) => {
       if (e.target === back) close();
     });
+    document.addEventListener('keydown', onKey);
     document.body.append(back);
     return { close, box };
   }
@@ -840,10 +874,11 @@ export class App {
     exportArea.value = exportString(this.s, Date.now());
     const importArea = h('textarea', { placeholder: 'Paste an export string (LR1:...)' }) as HTMLTextAreaElement;
     const msg = h('span.msg');
+    const section = (t: string) => h('h3', { style: 'font-size:12px;color:var(--muted);margin:14px 0 6px' }, t);
     const m = this.modal(
-      'Save',
+      'Menu',
       h('div.msg', {}, `Autosaves every ${K.autosaveSeconds}s to this browser. Offline progress is capped at ${K.offlineCapSeconds / 3600}h.`),
-      h('h3', { style: 'font-size:12px;color:var(--muted);margin:14px 0 6px' }, 'Export'),
+      section('Export'),
       exportArea,
       h(
         'div.row',
@@ -866,7 +901,7 @@ export class App {
         ),
         msg,
       ),
-      h('h3', { style: 'font-size:12px;color:var(--muted);margin:14px 0 6px' }, 'Import'),
+      section('Import'),
       importArea,
       h(
         'div.row',
@@ -888,33 +923,48 @@ export class App {
           },
           'Load save',
         ),
+        h('button.btn', { onclick: () => m.close() }, 'Close'),
+      ),
+      section('Reset progress'),
+      h('div.msg', {}, 'Start over from Generation 1 with nothing carried over. Export first if you might want this save back.'),
+      h('div.row', {}, h('button.btn.danger', { onclick: () => this.confirmReset(m) }, 'Reset all progress…')),
+    );
+  }
+
+  private confirmReset(menu: { close: () => void }): void {
+    const s = this.s;
+    const g = s.prestige.generation;
+    const cancel = h('button.btn.primary', { onclick: () => c.close() }, 'Cancel') as HTMLButtonElement;
+    const c = this.modal(
+      'Reset all progress?',
+      h('p', {}, 'Are you sure you want to lose all your progress in this save?'),
+      h(
+        'p.msg',
+        {},
+        `Generation ${g} · ${generationName(g)}, ×${fmt(s.prestige.multiplier)} algorithmic efficiency, ${s.caps} capabilities this build ` +
+          `and the records of ${s.prestige.history.length} earlier generation${s.prestige.history.length === 1 ? '' : 's'} will be erased. This can't be undone.`,
+      ),
+      h(
+        'div.row',
+        {},
+        cancel,
         h(
           'button.btn.danger',
           {
-            onclick: (e: Event) => {
-              // Two-click confirm in the page: native confirm() is blocked in sandboxed frames.
-              const btn = e.currentTarget as HTMLButtonElement;
-              if (btn.dataset.armed !== '1') {
-                btn.dataset.armed = '1';
-                btn.textContent = 'Click again to erase everything';
-                setTimeout(() => {
-                  btn.dataset.armed = '';
-                  btn.textContent = 'Hard reset';
-                }, 4000);
-                return;
-              }
+            onclick: () => {
               this.s = initialState((Math.random() * 2 ** 32) >>> 0);
               this.save();
-              m.close();
+              c.close();
+              menu.close();
               this.el.caps.dataset.sig = '';
-              this.log('info', 'Hard reset.');
+              this.log('info', 'Progress reset. Generation 1 · ' + generationName(1) + '.');
             },
           },
-          'Hard reset',
+          'Yes, erase everything',
         ),
-        h('button.btn', { onclick: () => m.close() }, 'Close'),
       ),
     );
+    cancel.focus();
   }
 
   private showAway(sum: OfflineSummary): void {
@@ -923,7 +973,7 @@ export class App {
     const rows: [string, string][] = [
       ['Away', duration(sum.awaySeconds) + (capped ? ` (simulated ${duration(sum.seconds)}, the cap)` : '')],
       ['Tokens trained', '+' + fmt(sum.tokens)],
-      ['Loss', `${sum.lossBefore.toFixed(3)} → ${lossNow.toFixed(3)}`],
+      ['Loss', `${lossStr(sum.lossBefore)} → ${lossStr(lossNow)}`],
       ['Money earned', '+' + money(sum.money)],
     ];
     if (sum.capabilities.length) rows.push(['Capabilities', sum.capabilities.map((i) => CAPABILITIES[i].name).join(', ')]);
