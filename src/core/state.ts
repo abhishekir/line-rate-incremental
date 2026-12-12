@@ -48,6 +48,10 @@ export interface GameState {
   elephant: ElephantFlow | null;
   /** Sim time of the next elephant flow; -1 = not scheduled yet. */
   nextElephantAt: number;
+  /** A failed spine / fabric module (co-packaged optics designs only). */
+  failure: SwitchFailure | null;
+  /** Sim time of the next switch failure; -1 = not scheduled yet. */
+  nextFailureAt: number;
   elephantSplitTimer: number;
 
   /** Number of capabilities unlocked this run. */
@@ -67,6 +71,12 @@ export interface GameState {
     multiplier: number;
     /** Finished generations, oldest first. */
     history: GenerationRecord[];
+    /** This generation's switch-ASIC design (defs/designs); null = reference design. */
+    design: string | null;
+    /** Fixed per save: picks the designs on offer at each refresh. */
+    seed: number;
+    /** One-time upgrade levels at the last refresh, for "Rebuild". */
+    blueprint: Record<string, number>;
   };
 
   /** UI discovery memory: ids of revealed panels/upgrades. Survives prestige. */
@@ -85,8 +95,17 @@ export interface GameState {
   };
 }
 
+export interface SwitchFailure {
+  /** Index of the failed spine / fabric module. */
+  module: number;
+  /** Seconds until the vendor swaps it on its own. */
+  remaining: number;
+}
+
 export interface GenerationRecord {
   gen: number;
+  /** Switch-ASIC design it ran on (null = reference design or unknown). */
+  design?: string | null;
   /** Sim seconds the generation lasted; null for generations played before records existed. */
   time: number | null;
   /** Capabilities reached. */
@@ -119,13 +138,15 @@ export function initialState(seed = 12345): GameState {
     },
     elephant: null,
     nextElephantAt: -1,
+    failure: null,
+    nextFailureAt: -1,
     elephantSplitTimer: 0,
     caps: 0,
     hype: 0,
     toggles: { opsAgent: true, admission: true, autoRebalance: true, autoscaler: true },
     opsTimer: 0,
     autoscaleTimer: 0,
-    prestige: { generation: 1, multiplier: 1, history: [] },
+    prestige: { generation: 1, multiplier: 1, history: [], design: null, seed: seed >>> 0, blueprint: {} },
     revealed: {},
     lossHistory: [],
     stats: {

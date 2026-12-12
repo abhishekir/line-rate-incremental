@@ -261,7 +261,7 @@ export class FabricView {
   private ensureScene(s: GameState, d: Derived, w: number, h: number): Scene {
     const nServe = Math.round(d.nServe);
     const idle = Math.round(d.nServe * d.servingIdle);
-    const key = [s.fabric.stage, s.fabric.ports, s.fabric.modules, d.gpus, nServe, idle, d.disagg, d.servingUnlocked, w, h].join('|');
+    const key = [s.fabric.stage, s.fabric.ports, s.fabric.modules, d.gpus, nServe, idle, d.disagg, d.kvOnFabric, d.servingUnlocked, w, h].join('|');
     if (this.scene?.key === key) return this.scene;
     const old = this.scene;
     const front = d.servingUnlocked;
@@ -323,7 +323,7 @@ export class FabricView {
     });
     for (const l of sc.links) {
       if (l.kind !== 'port') continue;
-      const kvPort = d.disagg && d.nServe > 0 ? (d.fabricLoadPerGpu - (1 - s.servingShare) * d.gpuRate) / Math.max(1e-9, s.servingShare) : 0;
+      const kvPort = d.kvOnFabric && d.nServe > 0 ? (d.fabricLoadPerGpu - (1 - s.servingShare) * d.gpuRate) / Math.max(1e-9, s.servingShare) : 0;
       l.target = l.serving ? kvPort / d.linkCap : d.nTrain > 0 ? (d.gpuRate / d.linkCap) * throttle * activity : 0;
     }
   }
@@ -436,9 +436,15 @@ export class FabricView {
           ctx.fillStyle = grad;
           roundRect(ctx, b.x, b.y, b.w, b.h, nd.kind === 'tor' ? 8 : 4);
           ctx.fill();
-          ctx.strokeStyle = nd.kind === 'spine' || nd.kind === 'fm' ? th.accentDim : nd.lit ? th.line2 : th.line;
-          ctx.lineWidth = 1;
+          const dark = (nd.kind === 'spine' || nd.kind === 'fm') && s.failure?.module === nd.idx;
+          ctx.strokeStyle = dark ? '#ff5d5d' : nd.kind === 'spine' || nd.kind === 'fm' ? th.accentDim : nd.lit ? th.line2 : th.line;
+          ctx.lineWidth = dark ? 2 : 1;
           ctx.stroke();
+          if (dark) {
+            ctx.fillStyle = 'rgba(255,60,60,0.25)';
+            roundRect(ctx, b.x, b.y, b.w, b.h, 4);
+            ctx.fill();
+          }
           if (sw) this.drawLeds(ctx, nd, d, s);
           if (nd.label && b.w > 22) {
             ctx.fillStyle = nd.lit || !sw ? '#8a98a6' : '#45515d';
@@ -549,7 +555,7 @@ export class FabricView {
     const inWindow = this.phase > 1 - window;
     const burstMul = !sched ? 1 : overlap ? 1 : inWindow ? 1 / window : 0;
     const kvShare =
-      d.disagg && d.fabricLoadPerGpu > 0
+      d.kvOnFabric && d.fabricLoadPerGpu > 0
         ? Math.max(0, 1 - ((1 - s.servingShare) * d.gpuRate) / d.fabricLoadPerGpu)
         : 0;
     const ecn = level(s, 'ecn') > 0;
@@ -866,7 +872,7 @@ export class FabricView {
       x += 14 + ctx.measureText(label).width + 10;
     };
     if (d.nTrain > 0) dot('#39d98a', 'gradients');
-    if (d.disagg) dot(KV, 'KV cache');
+    if (d.kvOnFabric) dot(KV, 'KV cache');
     if (level(s, 'ecn') > 0) dot('#39d98a', 'ECN-marked', true);
     if (d.servingUnlocked) dot(REQ, 'requests');
   }
@@ -1039,7 +1045,7 @@ export class FabricView {
       const mod = sc.nodes[l.other];
       const ends = `${s.fabric.stage === 1 ? 'LC' : 'Leaf '}${sw.idx + 1}${sw.count > 1 ? '…' : ''} ↔ ${s.fabric.stage === 1 ? 'FM' : 'Spine '}${mod.idx + 1}`;
       if (!l.lit) return [ends, ['State', 'dark'], 'No GPUs behind this line card / leaf yet, so nothing is hashed onto this link.'];
-      const kvShare = d.disagg && d.fabricLoadPerGpu > 0 ? 1 - ((1 - s.servingShare) * d.gpuRate) / d.fabricLoadPerGpu : 0;
+      const kvShare = d.kvOnFabric && d.fabricLoadPerGpu > 0 ? 1 - ((1 - s.servingShare) * d.gpuRate) / d.fabricLoadPerGpu : 0;
       const rows: [string, ...(string | [string, string])[]] = [
         ends,
         ['Links', `${perLink} × ${speed}`],

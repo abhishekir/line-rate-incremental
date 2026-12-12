@@ -16,6 +16,9 @@ import {
   canRebalance,
   gateCaps,
   generationName,
+  designFx,
+  designOf,
+  replaceSwitch,
   tierLabel,
   refreshHardwareGain,
   cloneState,
@@ -51,6 +54,10 @@ export interface BotConfig {
    * when the fabric is saturated). Measures how much optimization matters.
    */
   naive: boolean;
+  /** Tape out this ASIC design at every refresh (default: the first one offered). */
+  design?: string;
+  /** Seconds before an active player notices a dark spine and replaces it. */
+  replaceAfter: number;
 }
 
 export const DEFAULT_BOT: BotConfig = {
@@ -61,6 +68,7 @@ export const DEFAULT_BOT: BotConfig = {
   prestigeWait: 300,
   respectReveal: true,
   naive: false,
+  replaceAfter: 10,
 };
 
 export interface TimelineEntry {
@@ -97,6 +105,8 @@ export interface BotResult {
     run: number;
     duration: number;
     prestigeMult: number;
+    /** ASIC design this generation ran on. */
+    design: string | null;
     /** End of run: what bound training, and what the next refresh is. */
     end?: { util: number; uPort: number; uFabric: number; knee: number; next: string; hwGain: number; gpus: number };
   }[];
@@ -351,10 +361,11 @@ export function runBot(opts: {
         lastPurchase = s.time;
       }
       // Active play: rebalance on skew or elephants.
-      const autoOn = level(s, 'autoRebalance') > 0;
+      const autoOn = level(s, 'autoRebalance') > 0 && !designFx(s).noTelemetry;
       if (!cfg.naive && canRebalance(s) && ((!autoOn && s.fabric.skew > cfg.rebalanceSkew) || s.elephant)) {
         rebalance(s, events);
       }
+      if (!cfg.naive && s.failure && K.failure.duration - s.failure.remaining >= cfg.replaceAfter) replaceSwitch(s, events);
     }
 
     for (const e of events) {
@@ -409,10 +420,12 @@ export function runBot(opts: {
         run,
         duration: s.time,
         prestigeMult: mult,
+        design: s.prestige.design,
         end: { util: d.util, uPort: d.uPort, uFabric: d.uFabric, knee: d.knee, next, hwGain, gpus: d.gpus },
       });
       if (run >= runsWanted) break;
-      s = prestige(s, events);
+      s = prestige(s, events, cfg.design === 'reference' ? null : cfg.design);
+      log(`tape-out: ${designOf(s)?.name ?? 'reference design'}`);
       run++;
       lastPurchase = 0;
       worstGap = { gap: 0, at: 0 };
@@ -423,7 +436,7 @@ export function runBot(opts: {
   }
   if (runs.length < run) {
     maxGap.push({ run, ...worstGap });
-    runs.push({ run, duration: s.time, prestigeMult: NaN });
+    runs.push({ run, duration: s.time, prestigeMult: NaN, design: s.prestige.design });
   }
   return { timeline, snapshots, maxGap, runs, spend, finalState: s };
 }

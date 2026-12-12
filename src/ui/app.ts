@@ -26,6 +26,15 @@ import {
   maxAccel,
   maxLinkTier,
   frontierBonus,
+  designFx,
+  designOf,
+  designOffers,
+  DESIGN_BY_ID,
+  maxOpticsTier,
+  rebuild,
+  rebuildPlan,
+  replaceSwitch,
+  type AsicDesign,
   refreshGainFactor,
   refreshHardwareGain,
   startLinkTier,
@@ -73,6 +82,7 @@ export class App {
   private lastSave = Date.now();
   private clickPulse = 0;
   private genPopOpen = false;
+  private rebuildAt?: number;
   /** Show every reached capability instead of only the latest few. */
   private capsExpanded = false;
   private genPopAt = 0;
@@ -172,6 +182,13 @@ export class App {
     void gained;
   }
 
+  /** Run a player action and route its events. */
+  private act(fn: (evs: GameEvent[]) => unknown): void {
+    const evs: GameEvent[] = [];
+    fn(evs);
+    this.handleEvents(evs);
+  }
+
   private doRebalance(): void {
     const evs: GameEvent[] = [];
     if (rebalance(this.s, evs)) this.fabric.flashRehash();
@@ -245,7 +262,22 @@ export class App {
           break;
         }
         case 'prestige':
-          this.log('good', `Generation ${e.generation} · ${generationName(e.generation)} begins. Algorithmic efficiency ×${fmt(e.multiplier)}.`);
+          this.log(
+            'good',
+            `Generation ${e.generation} · ${generationName(e.generation)} begins on ${e.design ? DESIGN_BY_ID[e.design].name : 'the reference design'}. Algorithmic efficiency ×${fmt(e.multiplier)}.`,
+          );
+          break;
+        case 'switchFailed': {
+          const what = this.s.fabric.stage === 1 ? `Fabric module FM${e.module + 1}` : `Spine S${e.module + 1}`;
+          this.toast('warn', `${what} went dark`, 'A co-packaged laser failed. Its links are down until you replace it.', '', 5000);
+          this.log('warn', `${what} went dark: laser failure.`);
+          break;
+        }
+        case 'switchReplaced':
+          this.log(e.manual ? 'good' : 'warn', e.manual ? 'Failed switch replaced.' : 'The vendor swapped the failed switch.');
+          break;
+        case 'rebuild':
+          this.log('info', `Rebuilt ${e.count} upgrade${e.count === 1 ? '' : 's'} from last generation.`);
           break;
         default:
           break;
@@ -411,6 +443,11 @@ export class App {
     };
     E.rebalanceBtn = h('button.btn.primary.hidden', { onclick: () => this.doRebalance(), title: 'Re-hash ECMP flows (R)' }, 'Rebalance ECMP');
     E.elephant = h('span.elephant-alert.hidden');
+    E.failure = h(
+      'button.btn.danger.failure-alert.hidden',
+      { onclick: () => this.act((evs) => replaceSwitch(this.s, evs)), title: 'Swap the dark switch now' },
+      '',
+    );
     E.toggles = h('span', { style: 'display:flex;gap:14px;flex-wrap:wrap' });
     const fabricCard = h(
       'section.card',
@@ -426,7 +463,7 @@ export class App {
         meter('mUtil', 'GPU utilization'),
       ),
       (E.bottleneck = h('div.bottleneck-note')),
-      h('div.fabric-actions', {}, E.rebalanceBtn, E.elephant, E.toggles),
+      h('div.fabric-actions', {}, E.rebalanceBtn, E.elephant, E.failure, E.toggles),
     );
     this.logList = h('ul.log');
     const logCard = h('section.card', {}, h('h2', {}, 'Event log'), this.logList);
@@ -437,7 +474,21 @@ export class App {
       () => this.s,
       (evs) => this.handleEvents(evs),
     );
-    const shopCard = h('section.card', {}, h('h2', {}, 'Procurement', (E.shopAside = h('span.aside'))), this.shop.root);
+    E.rebuild = h(
+      'button.btn.primary.rebuild.hidden',
+      {
+        onclick: () => this.act((evs) => rebuild(this.s, evs)),
+        title: 'Buy back the one-time upgrades you had last generation, cheapest first, as money allows',
+      },
+      '',
+    );
+    const shopCard = h(
+      'section.card',
+      {},
+      h('h2', {}, 'Procurement', (E.shopAside = h('span.aside'))),
+      E.rebuild,
+      this.shop.root,
+    );
     const colShop = h('div.col.col-shop', {}, shopCard);
 
     this.toasts = h('div.toasts');
@@ -491,6 +542,13 @@ export class App {
     this.updatePrestige(s);
     this.shop.update(now);
     setText(E.shopAside, `${fmt(d.gpus)} GPUs`);
+    // Rebuild: refreshed a few times a second; the plan simulates purchases.
+    if (now - (this.rebuildAt ?? 0) > 250) {
+      this.rebuildAt = now;
+      const plan = rebuildPlan(s);
+      reveal(E.rebuild, plan.ids.length > 0);
+      if (plan.ids.length) setText(E.rebuild, `↻ Rebuild ${plan.ids.length} upgrade${plan.ids.length === 1 ? '' : 's'} from last generation · ${money(plan.cost)}`);
+    }
   }
 
   private updateSplit(s: GameState, d: Derived, sched: boolean): void {
@@ -635,7 +693,7 @@ export class App {
     const stage = s.fabric.stage;
     setText(
       E.fabricAside,
-      `${tierLabel(level(s, 'optics'))} · ${['ToR', 'chassis', 'leaf-spine'][stage]}` +
+      `${designOf(s) ? designOf(s)!.name + ' · ' : ''}${tierLabel(level(s, 'optics'))} · ${['ToR', 'chassis', 'leaf-spine'][stage]}` +
         (stage > 0 ? ` · ${ratio(d.oversub)} oversubscribed` : ''),
     );
     const m = (key: string, text: string, frac: number, color: string) => {
@@ -684,6 +742,12 @@ export class App {
 
     reveal(E.elephant, !!s.elephant);
     if (s.elephant) setText(E.elephant, `🐘 Elephant flow: +${pct(s.elephant.strength)} imbalance · ${Math.ceil(s.elephant.remaining)}s left`);
+    reveal(E.failure, !!s.failure);
+    if (s.failure)
+      setText(
+        E.failure,
+        `⚠ ${stage === 1 ? 'FM' : 'S'}${s.failure.module + 1} dark · Replace (vendor in ${Math.ceil(s.failure.remaining)}s)`,
+      );
 
     const toggles: [keyof GameState['toggles'], string, string][] = [
       ['autoRebalance', 'autoRebalance', 'Auto-rebalance'],
@@ -691,7 +755,8 @@ export class App {
       ['admission', 'admission', 'Admission control'],
     ];
     const owned = toggles.filter(([, id]) => level(s, id) > 0);
-    const sig = owned.map((o) => o[0]).join(',');
+    const blind = !!designFx(s).noTelemetry;
+    const sig = owned.map((o) => o[0]).join(',') + (blind ? '|blind' : '');
     if (E.toggles.dataset.sig !== sig) {
       E.toggles.dataset.sig = sig;
       E.toggles.replaceChildren(
@@ -700,7 +765,15 @@ export class App {
           cb.checked = s.toggles[key];
           cb.addEventListener('change', () => setToggle(this.s, key, cb.checked));
           cb.dataset.key = key;
-          return h('label.toggle', {}, cb, label);
+          const dead = blind && key !== 'admission';
+          cb.disabled = dead;
+          return h(
+            `label.toggle${dead ? '.dead' : ''}` as 'label',
+            { title: dead ? 'Merchant silicon has no link telemetry: this automation can’t see the fabric.' : '' },
+            cb,
+            label,
+            dead ? ' (no telemetry)' : '',
+          );
         }),
       );
     }
@@ -732,7 +805,7 @@ export class App {
     // The case for the refresh: is the network what holds this build back?
     let why: HTMLElement;
     if (d.nTrain <= 0) why = h('div.why', {}, 'No GPUs training right now.');
-    else if (d.bottleneck !== 'compute' && waiting > 0.05 && level(s, 'optics') < maxLinkTier(g))
+    else if (d.bottleneck !== 'compute' && waiting > 0.05 && level(s, 'optics') < maxOpticsTier(s))
       why = h(
         'div.why.net',
         {},
@@ -763,6 +836,7 @@ export class App {
           `Algorithmic efficiency ×${fmt(refreshGainFactor(s))} this refresh (×${K.prestige.algoGain}, ×${K.prestige.pastGate} per capability past ${gate.name}` +
             `${frontierBonus(s) > 1 ? `, ×${fmt(frontierBonus(s))} from frontier capabilities` : ''}). It speeds training only.`,
         ),
+        h('li', {}, `Designs on offer: ${designOffers(s).map((o) => o.name).join(', ')}. You pick one when you tape out.`),
         h('li', {}, `Builds start at ${tierLabel(startLinkTier(g + 1))} with ${accelName(maxAccel(g))}s; the next refresh needs ${gateCapability(g + 1).name}${gateCaps(g + 1) === gateCaps(g) ? ' again (the end of the tree)' : ''}.`),
         h('li', {}, 'Keeps: algorithmic efficiency, scheduler firmware, everything you discovered'),
         h('li', {}, 'Resets: GPUs, fabric, money, tokens, upgrades, capabilities'),
@@ -790,7 +864,7 @@ export class App {
         'li',
         {},
         h('span.sw', { style: `background:${t.accent};box-shadow:0 0 0 2px ${alpha(t.accent, 0.25)}` }),
-        h('span.nm', {}, `Gen ${r.gen} · ${generationName(r.gen)}`),
+        h('span.nm', {}, `Gen ${r.gen} · ${generationName(r.gen)}${r.design ? ` · ${DESIGN_BY_ID[r.design]?.name ?? r.design}` : ''}`),
         h('span.d', {}, generationSummary(r.gen)),
         h('span.st', {}, stats),
       );
@@ -801,7 +875,8 @@ export class App {
       h(
         'div.rows',
         {},
-        ...row('Switch ASIC', `ports up to ${tierLabel(maxLinkTier(g))}`),
+        ...row('Switch ASIC', `${designOf(s)?.name ?? 'Reference design'} · ports up to ${tierLabel(maxOpticsTier(s))}`),
+        ...(designOf(s) ? row('Twist', `${designOf(s)!.upside} ${designOf(s)!.downside}`) : []),
         ...row('Accelerator', `${accelName(level(s, 'accel'))}${level(s, 'accel') < maxAccel(g) ? ` → ${accelName(maxAccel(g))} available` : ''}`),
         ...row('Algorithmic eff.', `×${fmt(s.prestige.multiplier)}`),
         ...row('Refresh at', `${gate.name} (L ≤ ${gate.threshold})${s.caps >= gateCaps(g) ? ' ✓' : ''}`),
@@ -836,36 +911,51 @@ export class App {
   private confirmPrestige(): void {
     const gain = prestigeGain(this.s);
     const next = this.s.prestige.generation + 1;
+    const offers = designOffers(this.s);
+    let chosen: AsicDesign | null = null;
+    const go = h('button.btn.primary', { disabled: true }, 'Pick a design') as HTMLButtonElement;
+    const cards = offers.map((o) => {
+      const card = h(
+        'button.design-card',
+        { type: 'button' },
+        h('div.dn', {}, o.name),
+        h('div.dp', {}, o.pitch),
+        h('div.up', {}, '+ ' + o.upside),
+        h('div.down', {}, '− ' + o.downside),
+        h('div.play', {}, o.play),
+      ) as HTMLButtonElement;
+      card.onclick = () => {
+        chosen = o;
+        for (const c of cards) c.classList.toggle('picked', c === card);
+        go.disabled = false;
+        go.textContent = `Tape out ${generationName(next)} · ${o.name}`;
+      };
+      return card;
+    });
+    go.onclick = () => {
+      if (!chosen) return;
+      const evs: GameEvent[] = [];
+      this.s = prestige(this.s, evs, chosen.id);
+      this.handleEvents(evs);
+      this.save();
+      m.close();
+      const g = this.s.prestige.generation;
+      this.toast('cap', `Generation ${g} · ${generationName(g)} · ${chosen.name}`, `${chosen.upside} ${chosen.downside}`, chosen.play, 9000);
+    };
     const m = this.modal(
       `Tape out ${generationName(next)}?`,
       h('p', {}, generationSummary(next)),
+      h('h3.design-h', {}, 'Choose the die. Each design bends the rules for one generation.'),
+      h('div.design-grid', {}, ...cards),
       h(
-        'p',
+        'p.msg',
         {},
-        `Your build resets: GPUs, fabric, money and the model. You keep ×${fmt(gain)} algorithmic efficiency (every trained token counts ×${fmt(gain)}), the scheduler and everything you discovered. ` +
+        `Your build resets: GPUs, fabric, money and the model. You keep ×${fmt(gain)} algorithmic efficiency, the scheduler and everything you discovered. ` +
           `To refresh again you'll need ${gateCapability(next).name}.`,
       ),
-      h(
-        'div.row',
-        {},
-        h(
-          'button.btn.primary',
-          {
-            onclick: () => {
-              const evs: GameEvent[] = [];
-              this.s = prestige(this.s, evs);
-              this.handleEvents(evs);
-              this.save();
-              m.close();
-              const g = this.s.prestige.generation;
-              this.toast('cap', `Generation ${g} · ${generationName(g)}`, generationMotto(g), generationSummary(g), 7000);
-            },
-          },
-          'Tape out',
-        ),
-        h('button.btn', { onclick: () => m.close() }, 'Not yet'),
-      ),
+      h('div.row', {}, go, h('button.btn', { onclick: () => m.close() }, 'Not yet')),
     );
+    m.box.classList.add('wide');
   }
 
   private showSettings(): void {
