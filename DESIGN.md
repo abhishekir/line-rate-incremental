@@ -52,7 +52,28 @@ of tokens, more than one run's economy can grow throughput by.
 | 9 | Chip design | 2.33 | 1.1e11 | 2 | 2 | Refresh gain ×1.25; gate of generation 4 |
 | 10 | Scientific discovery | 2.2 | 4.9e11 | 3 | 3 | Gate of generation 5 |
 | 11 | Automated AI research | 2.09 | 2.6e12 | 2.5 | 2 | Refresh gain ×1.5; gate of generation 6 |
-| 12 | Open-ended discovery | 2 | 1.5e13 | 3 | 2 | Gate of generation 7 and later |
+| 12 | Open-ended discovery | 2 | 1.5e13 | 3 | 2 | Gate of generation 7 |
+| 13 | Embodied robotics | 1.9323 | 8.2e13 | 2 | 3 | Gate of generation 8 |
+| 14 | Protein design | 1.8796 | 4.6e14 | 3 | 2 | |
+| 15 | Photonics design | 1.8386 | 2.6e15 | 2 | 2 | Refresh gain ×1.25 |
+| 16 | Proves theorems | 1.8068 | 1.5e16 | 2.5 | 2 | |
+| 17 | Plasma control | 1.7822 | 8.3e16 | 3 | 2 | |
+| 18 | Runs companies | 1.7631 | 4.9e17 | 3 | 3 | |
+| 19 | Materials discovery | 1.7484 | 2.9e18 | 2.5 | 2 | |
+| 20 | Recursive self-improvement | 1.7371 | 1.7e19 | 2 | 2 | Refresh gain ×1.5 |
+| 21 | Whole-cell simulation | 1.7284 | 1.0e20 | 3 | 2 | |
+| 22 | New physics | 1.7217 | 6.0e20 | 3 | 3 | |
+| 23 | Planet-scale planning | 1.7165 | 3.7e21 | 2.5 | 2 | |
+| 24 | Superintelligence | 1.7126 | 2.2e22 | 3 | 2 | Gate of generation 19 and later; end of the tree |
+
+Capability g + 5 is generation g's gate. From capability 12 on, thresholds are
+set from tokens, not round losses: each needs ×5.5 more tokens than the last,
+rising to ×6.2. That matches how much a generation multiplies throughput
+(×2.5 algorithmic efficiency × ×2 hardware × a few % more GPUs), so runs keep
+the same length. Close to L∞ the thresholds need four decimals, and the loss
+display switches to four below 1.9. The loss chart plots log(L − L∞) (labelled in
+L), so late thresholds stay evenly spaced instead of piling up at the bottom.
+The capability list folds all but the latest four reached.
 
 Price and demand multipliers stack: each capability raises both what a token is
 worth and how many tokens users want. Every launch also adds a demand spike
@@ -165,7 +186,8 @@ income   = $1/s grant + served · price
 
 Optics are priced per link (`$/link × max(8, GPU links + lit uplinks)`): 25G
 $50, 50G $20K, 100G $2M, 200G $20M, 400G $200M, 800G $2B, 1.6T $20B per link,
-×10 per tier after that. A bigger fabric costs more to re-cable. Generation g
+×5 per tier after that (3.2T $100B, 6.4T $500B, …). Link speeds keep doubling
+(labels switch to P past 1000T). A bigger fabric costs more to re-cable. Generation g
 can buy up to tier g (25G in generation 1) and starts each build two tiers
 below that (never below 10G).
 
@@ -234,7 +256,7 @@ GPU cost = $10 · 1.04ⁿ        (needs a free port)
 
 Accelerators (one new model per generation, from generation 2) replace every
 GPU at once: `$/GPU × GPUs`, with $/GPU = $100K, $10M, $60M, $400M, $3B, $20B,
-$150B, … for levels 1, 2, 3, … Generation g can buy up to level g − 1 and starts
+then ×5 per level, for levels 1, 2, 3, … Generation g can buy up to level g − 1 and starts
 at level g − 2 (never below the base GPU).
 
 Upgrades are hidden until you hold at least 50% of their cost, then stay
@@ -257,15 +279,24 @@ the records of the ones before it.
 | 5 Opal | 10 Scientific discovery | 100G → 400G | Topaz → Opal |
 | 6 Peridot | 11 Automated AI research | 200G → 800G | Opal → Peridot |
 | 7 Obsidian | 12 Open-ended discovery | 400G → 1.6T | Peridot → Obsidian |
+| 8 Aquamarine II | 13 Embodied robotics | 800G → 3.2T | Obsidian → Aquamarine II |
+| … | one more each | one more tier each | one more each |
+| 19 Opal III | 24 Superintelligence | 1.6P → 6.6P | Topaz III → Opal III |
 
-The gate is capability `5 + g` (capped at the last one), so every generation
-reaches one capability further than the last.
+The gate is capability `5 + g`, so every generation reaches one capability
+further than the last, up to generation 19. After that the gate stays at the
+last capability, and the panel says the tree has ended.
 
 ```
-M_next = M · 2.5 · 1.5^(caps − gate) · Π(refresh bonuses reached)
+M_next = M · 2.5 · 1.5^(caps − gate) · Π(refresh bonuses of capabilities ≥ gate)
 ```
 
-Refresh bonuses: Chip design ×1.25, Automated AI research ×1.5.
+Refresh bonuses: Chip design ×1.25, Automated AI research ×1.5, Photonics design
+×1.25, Recursive self-improvement ×1.5. A bonus counts only on a refresh that
+reaches its capability at or past the gate, i.e. once, as the new frontier.
+When every later generation re-earned it, the bonuses compounded (×26 per
+refresh by generation 12 against ×6 more tokens per gate) and runs collapsed to
+seconds.
 
 Resets money, tokens, GPUs, fabric, upgrades and capabilities. Keeps M, the
 discoveries (revealed UI), toggles and the scheduler (shipped in firmware).
@@ -283,6 +314,10 @@ first.
 
 * `localStorage["line-rate-save"]` = `{ v, savedAt, state }`, autosaved every 10 s
   and on tab hide/close. Export strings are `LR1:` + base64(JSON).
+* ⚙ Menu (top right) holds export, import and **Reset all progress**, which asks
+  "Are you sure you want to lose all your progress in this save?" in a second
+  dialog (Cancel is focused; Esc cancels) before it replaces the save with a
+  fresh generation 1.
 * Loading runs `MIGRATIONS[v]` up to `SAVE_VERSION` (now 3), then fills any
   missing fields from `initialState()`. v1 → v2 converts uplink counts to fabric
   modules and the old serving upgrade to batching/KV-cache levels. v2 → v3 maps
@@ -331,30 +366,40 @@ touches the split, never rebalances). Both refresh 5 minutes after the gate.
 | Reasoning (gate) | 31:59 | 41:28 |
 | Refresh | 36:59 | 46:28 |
 
-**Every generation** (greedy; naive in brackets)
+**Every generation** (greedy; naive refresh in brackets)
 
 | Gen | Top optics | New accelerator | Gate | Refresh | Longest gap |
 | --- | --- | --- | --- | --- | --- |
 | 1 Aquamarine | 25G at 4:00 | — | 31:59 | 36:59 (46:28) | 65 s |
-| 2 Cobalt | 50G at 11:12 | 11:12 (24:16) | 33:34 | 38:34 (48:23) | 62 s |
-| 3 Rhodolite | 100G at 9:12 | 14:04 (38:08) | 28:06 | 33:06 (46:19) | 80 s |
-| 4 Topaz | 200G at 15:28 | 15:28 (44:02) | 26:50 | 31:50 (49:24) | 95 s |
-| 5 Opal | 400G at 27:30 | 27:30 | 26:35 | 31:35 | 90 s |
-| 6 Peridot | 800G at 21:44 | 21:44 | 21:01 | 26:01 | 63 s |
+| 2 Cobalt | 50G at 11:12 | 11:12 | 33:34 | 38:34 (48:23) | 62 s |
+| 3 Rhodolite | 100G at 9:12 | 14:04 | 28:06 | 33:06 (46:19) | 80 s |
+| 4 Topaz | 200G at 15:28 | 15:28 | 26:50 | 31:50 (49:24) | 95 s |
+| 5 Opal | 400G at 27:30 | 27:30 | 26:35 | 31:35 (40:00) | 90 s |
+| 6 Peridot | 800G at 27:10 | 27:10 | 25:47 | 30:47 (40:20) | 114 s |
+| 7 Obsidian | 1.6T at 20:56 | 20:56 | 19:01 | 24:01 (36:47) | 125 s |
+| 8 Aquamarine II | 3.2T at 23:22 | 23:22 | 20:26 | 25:26 (39:57) | 100 s |
+| 10 Rhodolite II | 12.8T at 22:11 | 22:11 | 21:09 | 26:09 (41:58) | 86 s |
+| 12 Opal II | 51.2T at 20:32 | 20:32 | 19:42 | 24:42 (41:21) | 75 s |
+| 14 Obsidian II | 204.8T at 24:40 | 24:40 | 23:26 | 28:26 | 82 s |
+| 16 Cobalt III | 819.2T at 21:17 | 21:17 | 20:02 | 25:02 | 82 s |
+| 19 Opal III | 6.6P at 11:50 | 11:50 | 21:44 | 26:44 | 106 s |
+| 20 Peridot III (tree ended) | 13.1P at 9:28 | 9:28 | 7:30 | 12:30 | 125 s |
 
-Every generation, greedy and naive, ends at 80% GPU utilization with the next
-ASIC worth ×1.25 on the same cluster. A human who reads, explores and doesn't
-optimize every second should land between the two columns plus thinking time.
-`tests/pacing.test.ts` guards five generations: scheduler < 150 s, gate 6 in
-25–45 min, later generations 15–45 min, each reaches its gate in order, buys its
-accelerator, ends network-bound (u past the knee, utilization < 95%, next ASIC
-> ×1.1) and never goes 2 minutes without a purchase.
+Generations 1–19 take 22–39 min greedy and 37–49 min naive (naive checked
+through 12), and every one buys its accelerator and ends at 80% GPU utilization
+with the next ASIC worth ×1.25 on the same cluster. From generation 7 the greedy
+bot often reaches the gate first and buys the new hardware during its 5-minute
+wait. A human who reads, explores and doesn't optimize every second should
+land between the two columns plus thinking time. `tests/pacing.test.ts` guards
+five generations: scheduler < 150 s, gate 6 in 25–45 min, later generations
+15–45 min, each reaches its gate in order, buys its accelerator, ends
+network-bound (u past the knee, utilization < 95%, next ASIC > ×1.1) and never
+goes 2 minutes without a purchase. `tests/generations.test.ts` checks the gate
+moves every generation to 19 and that prices and rates stay finite to 40.
 
-Known limits: the capability list ends at 12, so from generation 7 on the gate
-stays at Open-ended discovery and runs shorten (an earlier 7-run sim: 18:33 for
-generation 7, with a 134 s gap). Mid-run, the fabric can still have headroom
-for a while between the top optics and the new accelerator; the refresh card
-says so.
+Known limits: past generation 19 the tree has ended, so runs shrink (12:30,
+7:33, 5:34 for 20–22). Mid-run, the fabric can still have headroom for a while
+between the top optics and the new accelerator; the refresh card says so.
 
 ## Dev aids
 

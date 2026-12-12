@@ -77,6 +77,7 @@ export function gateCapability(gen: number) {
 }
 
 export function linkLabel(gbps: number): string {
+  if (gbps >= 1e6) return `${+(gbps / 1e6).toFixed(1)}P`;
   return gbps >= 1000 ? `${+(gbps / 1000).toFixed(1)}T` : `${gbps}G`;
 }
 

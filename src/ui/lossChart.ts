@@ -1,9 +1,11 @@
 import { CAPABILITIES, K, lossAt, N, tokensForLoss, type GameState } from '../core';
 import { setupCanvas } from './dom';
-import { fmt } from './format';
 import { alpha, THEMES, type Theme } from './themes';
 
-/** Live log-log loss curve with capability thresholds. */
+/**
+ * Live loss curve with capability thresholds. Log tokens across; log reducible loss
+ * (L − L∞) up, labelled in L, so late thresholds near L∞ stay evenly spaced.
+ */
 
 let T: Theme = THEMES[0];
 /** Colours follow the generation theme. */
@@ -20,21 +22,28 @@ export function drawLossChart(canvas: HTMLCanvasElement, s: GameState): void {
   const nextCap = CAPABILITIES[Math.min(s.caps, CAPABILITIES.length - 1)];
   const nextX = Math.log10(Math.max(10, N.toNumber(tokensForLoss(nextCap.threshold))));
   const x0 = 1;
-  const x1 = Math.min(14, Math.max(5, curX + 1, nextX + 0.6));
-  const y0 = Math.log10(K.loss.Linf * 0.95);
-  const y1 = Math.log10(K.loss.Linf + K.loss.A + 1);
+  const x1 = Math.max(5, curX + 1, nextX + 0.6);
+  const reducible = (L: number) => Math.max(1e-9, L - K.loss.Linf);
+  const y0 = Math.log10(Math.min(0.2, 0.6 * reducible(nextCap.threshold), 0.6 * reducible(lossAt(s.tokens))));
+  const y1 = Math.log10(K.loss.A + 0.5);
 
   const padL = 30;
   const padR = 8;
   const padT = 8;
   const padB = 18;
   const X = (lx: number) => padL + ((lx - x0) / (x1 - x0)) * (w - padL - padR);
-  const Y = (L: number) => padT + (1 - (Math.log10(L) - y0) / (y1 - y0)) * (h - padT - padB);
+  const Y = (L: number) => padT + (1 - (Math.log10(reducible(L)) - y0) / (y1 - y0)) * (h - padT - padB);
 
   // Grid
   ctx.font = '10px ui-monospace, monospace';
   ctx.textBaseline = 'middle';
   ctx.lineWidth = 1;
+  // Token labels: 1K, 1M, … at decade steps that fit (~36px each).
+  const fits = Math.max(1, Math.floor((w - padL - padR) / 36));
+  const labelEvery = [1, 2, 3, 6, 9, 12, 15].find((k) => (x1 - x0) / k <= fits) ?? 18;
+  const SUF = ['', 'K', 'M', 'B', 'T', 'Qa', 'Qi', 'Sx', 'Sp', 'Oc', 'No', 'Dc'];
+  const tokLabel = (d: number) =>
+    d < 3 ? String(10 ** d) : labelEvery % 3 === 0 && d / 3 < SUF.length ? `1${SUF[d / 3]}` : `1e${d}`;
   for (let d = Math.ceil(x0); d <= Math.floor(x1); d++) {
     const x = X(d);
     ctx.strokeStyle = T.line;
@@ -42,14 +51,17 @@ export function drawLossChart(canvas: HTMLCanvasElement, s: GameState): void {
     ctx.moveTo(x, padT);
     ctx.lineTo(x, h - padB);
     ctx.stroke();
-    if (d % (x1 - x0 > 8 ? 2 : 1) === 0) {
+    if (d % labelEvery === 0) {
       ctx.fillStyle = '#4d5a67';
       ctx.textAlign = 'center';
-      ctx.fillText(fmt(10 ** d), x, h - 7);
+      ctx.fillText(tokLabel(d), x, h - 7);
     }
   }
-  for (const L of [2, 3, 4, 6, 8, 11]) {
+  let lastTickY = -Infinity;
+  for (const L of [11, 8, 6, 4, 3, 2.5, 2.2, 2, 1.9, 1.8, 1.75, 1.72, 1.71, 1.705, 1.702, 1.701]) {
     const y = Y(L);
+    if (y > h - padB || y - lastTickY < 14) continue;
+    lastTickY = y;
     ctx.strokeStyle = T.line;
     ctx.beginPath();
     ctx.moveTo(padL, y);
@@ -59,18 +71,6 @@ export function drawLossChart(canvas: HTMLCanvasElement, s: GameState): void {
     ctx.textAlign = 'right';
     ctx.fillText(String(L), padL - 5, y);
   }
-
-  // Asymptote
-  ctx.setLineDash([2, 4]);
-  ctx.strokeStyle = T.line2;
-  const yInf = Y(K.loss.Linf);
-  ctx.beginPath();
-  ctx.moveTo(padL, yInf);
-  ctx.lineTo(w - padR, yInf);
-  ctx.stroke();
-  ctx.fillStyle = '#4d5a67';
-  ctx.textAlign = 'left';
-  ctx.fillText('L∞', padL + 3, yInf - 7);
 
   // Capability thresholds
   CAPABILITIES.forEach((c, i) => {

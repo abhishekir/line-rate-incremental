@@ -155,9 +155,20 @@ export function canPrestige(s: GameState): boolean {
 
 /** Algorithmic-efficiency factor this refresh adds (×, before compounding). */
 export function refreshGainFactor(s: GameState): number {
-  const past = Math.max(0, s.caps - gateCaps(s.prestige.generation));
-  let f = K.prestige.algoGain * Math.pow(K.prestige.pastGate, past);
-  for (let i = 0; i < s.caps && i < CAPABILITIES.length; i++) f *= CAPABILITIES[i].refreshBonus ?? 1;
+  const gate = gateCaps(s.prestige.generation);
+  const past = Math.max(0, s.caps - gate);
+  return K.prestige.algoGain * Math.pow(K.prestige.pastGate, past) * frontierBonus(s);
+}
+
+/**
+ * Capability refresh bonuses count only at or past this generation's gate: once, on the
+ * refresh where the capability is new frontier. Later generations pass it on the way
+ * and would otherwise compound it every refresh.
+ */
+export function frontierBonus(s: GameState): number {
+  let f = 1;
+  for (let i = gateCaps(s.prestige.generation) - 1; i < s.caps && i < CAPABILITIES.length; i++)
+    f *= CAPABILITIES[i].refreshBonus ?? 1;
   return f;
 }
 

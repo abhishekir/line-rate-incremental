@@ -220,6 +220,10 @@ describe('manual training and prestige', () => {
     s.prestige.generation = 4;
     s.caps = 9; // gate for gen 4, includes Chip design (×1.25)
     expect(refreshGainFactor(s)).toBeCloseTo(base * 1.25, 9);
+    // Later generations pass Chip design below their gate: its bonus doesn't compound.
+    s.prestige.generation = 5;
+    s.caps = 10;
+    expect(refreshGainFactor(s)).toBeCloseTo(base, 9);
   });
 
   it('a new accelerator doubles per-GPU compute and gradient traffic per port', () => {

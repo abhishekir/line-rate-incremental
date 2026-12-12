@@ -186,6 +186,14 @@ header.top {
   padding-left: 24px;
   line-height: 0.8;
 }
+.caps li.fold {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+}
+.caps li.fold:hover {
+  color: var(--accent);
+}
 
 .stats {
   display: flex;
@@ -922,7 +930,12 @@ input[type='range'] {
   border-radius: 14px;
   padding: 20px;
   width: min(520px, 92vw);
+  max-height: 90vh;
+  overflow-y: auto;
   box-shadow: 0 20px 60px #000c;
+}
+.modal p.msg {
+  font-size: 13px;
 }
 .modal h2 {
   margin: 0 0 12px;

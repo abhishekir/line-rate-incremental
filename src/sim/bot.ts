@@ -16,6 +16,7 @@ import {
   canRebalance,
   gateCaps,
   generationName,
+  tierLabel,
   refreshHardwareGain,
   cloneState,
   derive,
@@ -178,7 +179,7 @@ function visible(s: GameState, id: string, cfg: BotConfig): boolean {
   return !cfg.respectReveal || isRevealed(s, id) || N.gte(N.mul(s.money, 2), def.cost(s)) || namedFix(s) === id;
 }
 
-function candidates(s: GameState, cfg: BotConfig): Candidate[] {
+export function candidates(s: GameState, cfg: BotConfig): Candidate[] {
   const base = scoreWithBestShare(s, cfg);
   const out: Candidate[] = [];
   const portId = ['portLicense', 'lineCard', 'leaf'][s.fabric.stage];
@@ -366,7 +367,7 @@ export function runBot(opts: {
           const def = UPGRADE_BY_ID[e.id];
           if (def.kind === 'tier' && !seen.has(`${run}:${e.id}:${level(s, e.id)}`)) {
             seen.add(`${run}:${e.id}:${level(s, e.id)}`);
-            const name = e.id === 'optics' ? `${K.linkSpeeds[level(s, 'optics')]}G optics` : nameAtLevel(e.id, level(s, e.id) - 1);
+            const name = e.id === 'optics' ? `${tierLabel(level(s, 'optics'))} optics` : nameAtLevel(e.id, level(s, e.id) - 1);
             log(`buy ${name}`);
           }
           break;
