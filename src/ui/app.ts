@@ -413,7 +413,7 @@ export class App {
     E.fitBtn = h('button.btn', { onclick: () => this.fitToFabric(), title: 'Train with just enough GPUs to fill the fabric; serve with the rest' }, 'Fit training to fabric');
     E.autoscaleCb = h('input', { type: 'checkbox' }) as HTMLInputElement;
     E.autoscaleCb.addEventListener('change', () => setToggle(this.s, 'autoscaler', (E.autoscaleCb as HTMLInputElement).checked));
-    E.autoscale = h('label.toggle.hidden', { title: 'Moves GPUs between training and serving to meet demand, up to the slider' }, E.autoscaleCb, 'Autoscaler');
+    E.autoscale = h('label.toggle.hidden', { title: 'Serves only as many GPUs as user demand needs, never more than the slider (your serving budget); every other GPU trains. When demand needs more than the budget, it uses the whole budget.' }, E.autoscaleCb, 'Autoscaler');
     E.servingCard = h(
       'section.card.hidden',
       {},
@@ -580,11 +580,17 @@ export class App {
     if (!this.sliderDragging) slider.value = String(Math.round((auto ? s.servingMax : s.servingShare) * 100));
     reveal(E.sliderMark, auto);
     if (auto) E.sliderMark.style.left = `${(s.servingShare * 100).toFixed(1)}%`;
+    // The autoscaler serves only what demand needs, never more than the budget: say which limit it is at.
+    const need = d.shareNeeded * K.serving.autoscaleHeadroom;
+    const atBudget = need >= s.servingMax - 0.005;
+    const needText = d.shareNeeded >= 1 ? 'more than every GPU' : `${pct(need)} of GPUs`;
     setText(
       E.sliderLabel,
-      auto
-        ? `Serving budget ${pct(s.servingMax)} · autoscaler using ${pct(s.servingShare)}`
-        : `Serving ${pct(s.servingShare)} of GPUs`,
+      !auto
+        ? `Serving ${pct(s.servingShare)} of GPUs`
+        : atBudget
+          ? `Serving budget ${pct(s.servingMax)} · autoscaler using all of it: demand needs ${needText}`
+          : `Serving budget ${pct(s.servingMax)} · autoscaler using ${pct(s.servingShare)}: all demand met, the rest train`,
     );
     const nServeShown = Math.round(d.nServe);
     setText(E.nTrain, `${fmt(d.gpus - nServeShown)} GPUs`);
