@@ -246,16 +246,22 @@ export class App {
           this.log('info', msg);
           break;
         }
-        case 'elephantSpawn':
-          this.toast(
-            'warn',
-            'Elephant flow!',
-            'One giant flow is pinned to a single link. Rebalance to split it — kill it before it ends for a bounty.',
-            '',
-            5000,
-          );
-          this.log('warn', 'Elephant flow pinned a link.');
+        case 'elephantSpawn': {
+          // Once auto-rebalance is splitting them, elephants are routine: the log is enough.
+          const s = this.s;
+          const handled = level(s, 'autoRebalance') > 0 && s.toggles.autoRebalance && !designFx(s).noTelemetry;
+          if (!handled) {
+            this.toast(
+              'warn',
+              'Elephant flow!',
+              'One giant flow is pinned to a single link. Rebalance to split it — kill it before it ends for a bounty.',
+              '',
+              5000,
+            );
+          }
+          this.log('warn', handled ? 'Elephant flow pinned a link; auto-rebalance is splitting it.' : 'Elephant flow pinned a link.');
           break;
+        }
         case 'elephantKilled':
           this.log('good', `Elephant flow split up. Postmortem bounty: ${money(e.bounty)}.`);
           break;
@@ -313,6 +319,9 @@ export class App {
       reveals ? h('div.reveals', {}, '→ ' + reveals) : null,
     );
     t.addEventListener('click', () => t.remove());
+    // The same notice again replaces the one still showing instead of stacking.
+    for (const old of [...this.toasts.children]) if ((old as HTMLElement).dataset.title === title) old.remove();
+    t.dataset.title = title;
     this.toasts.append(t);
     while (this.toasts.children.length > 3) this.toasts.firstElementChild?.remove();
     setTimeout(() => {
