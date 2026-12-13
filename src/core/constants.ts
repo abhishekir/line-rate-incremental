@@ -81,7 +81,7 @@ export const K = {
     stagePrice: 8,
     /** A pod / building / campus / … costs this many GPU purchases, × growth per one owned. */
     groupPrice: 2,
-    groupGrowth: 1.25,
+    groupGrowth: 1,
     /** An upper-layer switch plane costs this many GPU purchases, × growth per one owned. */
     modulePrice: 1.5,
     moduleGrowth: 1.45,
@@ -92,6 +92,12 @@ export const K = {
      * Tuned with the bot for 20–40 minute generations.
      */
     tierTokens: [1, 16, 250, 3500, 30000, 330000],
+    /**
+     * Demand once the model is smart enough for the next cluster size: reaching
+     * the capability that unlocks pods / campus / region / continent / planet
+     * multiplies user demand by these (cumulative from leaf-spine).
+     */
+    tierDemand: [1, 1.7, 7, 70, 470, 3700],
   },
   /**
    * Switching layers above the leaves, lowest first (level 2 = pods → super-spines).
@@ -168,6 +174,11 @@ export const K = {
      * * (1 + hype). Serving beyond demand earns nothing.
      */
     demand: { d0: 400, q: 4 },
+    /**
+     * Users follow the sun: demand × (1 + swing · cos(2π (hour − peakHour) / 24)).
+     * One in-game day lasts `period` seconds of play; play starts at startHour.
+     */
+    day: { period: 240, swing: 0.5, peakHour: 14, startHour: 8 },
     /** A capability launch adds this much hype; it decays with time constant tau (s). */
     hype: { boost: 2, tau: 120 },
     /** Disaggregated prefill/decode: serving ×gain, but each serving GPU ships KV cache

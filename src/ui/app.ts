@@ -438,6 +438,12 @@ export class App {
       h('div.slider-wrap', {}, E.slider, (E.sliderMark = h('div.slider-mark.hidden'))),
       (E.sliderLabel = h('div.slider-label')),
       h(
+        'div.day-row',
+        { title: 'Users follow the sun: demand peaks mid-afternoon and bottoms out overnight. An in-game day lasts four minutes.' },
+        (E.dayClock = h('span.day-clock')),
+        (E.dayCurve = dayCurve()),
+      ),
+      h(
         'div.serve-meters',
         {},
         h(
@@ -602,6 +608,21 @@ export class App {
           ? `Serving budget ${pct(s.servingMax)} · autoscaler using all of it: demand needs ${needText}`
           : `Serving budget ${pct(s.servingMax)} · autoscaler using ${pct(s.servingShare)}: all demand met, the rest train`,
     );
+    // Time of day: clock, phase and where we are on the demand curve.
+    const hr = d.hour;
+    const phase = hr >= 11 && hr < 17 ? 'peak' : hr >= 6 && hr < 11 ? 'morning' : hr >= 17 && hr < 22 ? 'evening' : 'night';
+    const hh = Math.floor(hr);
+    const mm = Math.floor((hr - hh) * 60);
+    setText(
+      E.dayClock,
+      `${phase === 'night' ? '☾' : '☀'} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')} · ${phase} · demand ×${d.dayFactor.toFixed(2)}`,
+    );
+    const dot = E.dayCurve.querySelector('circle');
+    if (dot) {
+      dot.setAttribute('cx', ((hr / 24) * DAY_W).toFixed(1));
+      dot.setAttribute('cy', dayY(d.dayFactor).toFixed(1));
+    }
+
     const nServeShown = Math.round(d.nServe);
     setText(E.nTrain, `${fmt(d.gpus - nServeShown)} GPUs`);
     setText(E.nServe, `${fmt(nServeShown)} GPUs`);
@@ -1173,4 +1194,47 @@ const STAGE_MESSAGES: Record<number, string> = {
 
 function plural(x: string): string {
   return x.endsWith('s') ? `${x}es` : `${x}s`;
+}
+
+// ---- Day/night demand curve (Cluster split) ----
+const DAY_W = 240;
+const DAY_H = 26;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function dayY(factor: number): number {
+  const sw = K.serving.day.swing;
+  return DAY_H - 3 - ((factor - (1 - sw)) / (2 * sw)) * (DAY_H - 6);
+}
+
+/** 24 hours of demand: night shaded, the curve, and a dot for now. */
+function dayCurve(): HTMLElement {
+  const D = K.serving.day;
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'day-curve');
+  svg.setAttribute('viewBox', `0 0 ${DAY_W} ${DAY_H}`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  const x = (hour: number) => (hour / 24) * DAY_W;
+  for (const [a, b] of [
+    [0, 6],
+    [22, 24],
+  ]) {
+    const r = document.createElementNS(SVG_NS, 'rect');
+    r.setAttribute('class', 'night');
+    r.setAttribute('x', String(x(a)));
+    r.setAttribute('width', String(x(b) - x(a)));
+    r.setAttribute('height', String(DAY_H));
+    svg.append(r);
+  }
+  let d = '';
+  for (let i = 0; i <= 48; i++) {
+    const hour = i / 2;
+    const f = 1 + D.swing * Math.cos((2 * Math.PI * (hour - D.peakHour)) / 24);
+    d += `${i ? 'L' : 'M'}${x(hour).toFixed(1)},${dayY(f).toFixed(1)}`;
+  }
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', d);
+  svg.append(path);
+  const dot = document.createElementNS(SVG_NS, 'circle');
+  dot.setAttribute('r', '3.5');
+  svg.append(dot);
+  return svg as unknown as HTMLElement;
 }

@@ -154,7 +154,7 @@ backend network.
 batch    = 6 · batching · KV cache · HBM · 1.5^accel        decode sequences per GPU
 eff      = batch / (batch + 18)                             share of compute decode can use
 s_gpu    = g · eff · (disaggregated ? 1.4 · δ : 1)          serving tokens/s per GPU
-demand   = 400 · (8/L)^4 · Π(capability demand ×) · (1 + hype)
+demand   = 400 · (8/L)^4 · Π(capability demand ×) · tier(caps) · day(t) · (1 + hype)
 served   = min(n_s · s_gpu, demand)
 price    = 0.008 · (8/L)^3 · Π(capability price ×)
 income   = $1/s grant + served · price
@@ -169,10 +169,25 @@ income   = $1/s grant + served · price
 * Serving GPUs past demand sit idle and earn nothing, so serving is a sizing
   problem: σ should track demand. The demand meter shows served vs. turned away
   or idle.
+* **Intelligence brings users.** Besides the loss term and each capability's
+  own multiplier, the capabilities that unlock a bigger fabric stage (8 pods,
+  11 campus, 14 region, 17 continent, 20 planet) multiply demand by the
+  cumulative `K.scale.tierDemand` = ×1.7, 7, 70, 470, 3,700. Without it the
+  cluster outgrew its users: serving everyone took ~4% of the cluster at
+  campus scale and 0.008% at planet scale, so the autoscaler parked serving
+  near zero. The multipliers were set from bot runs so that serving every user
+  takes about 20–40% of the cluster at every scale (see Pacing).
+* **Day and night.** Users follow the sun: demand × (1 + 0.5 · cos(2π (h − 14) / 24)),
+  so ×1.5 at 14:00 and ×0.5 at 02:00. An in-game day lasts 240 s of play
+  (`K.serving.day`); the clock runs on total play time and starts at 08:00.
+  A fixed split either turns users away at the afternoon peak or idles
+  serving GPUs overnight; the autoscaler follows the curve. The cluster-split
+  card shows the clock, the phase and the day's demand curve.
 * **Hype.** Each capability launch sets `hype = max(hype, 2)` (demand ×3), which
   decays with τ = 120 s.
 * **Autoscaler** (capability 3). Every 1 s it sets σ to 1.05 × the share needed
-  to meet demand, capped by the budget the slider sets.
+  to meet demand, capped by the budget the slider sets. The label under the
+  slider says which limit it is at (demand or budget).
 * **Disaggregated prefill/decode** (capability 5). Serving ×1.4, but every
   serving GPU now ships KV cache over the backend fabric (`kv` above), so the
   serving fleet competes with training for uplinks, and a congested fabric
@@ -210,7 +225,7 @@ and each stage adds a switching layer on top of everything below it
 | 7 Planet (≈100M) | 16 | 20 | 5.12M | Continent (+10.24M) | Subsea cables | 100,000 |
 
 * **Climbing** costs 8 GPU lots and rounds ports up to whole groups. Up to 32
-  groups per stage. A group costs 2 lots × 1.25ⁿ; a plane costs 1.5 lots × 1.45ⁿ
+  groups per stage. A group costs a flat 2 lots (the lot price already climbs as the groups fill); a plane costs 1.5 lots × 1.45ⁿ
   (2 planes start installed, 12 max). Pricing in *lots* (the current price of
   the next GPU purchase × switch cost) keeps the fabric relevant whatever the
   GPU price has grown to.
@@ -450,7 +465,10 @@ map with routes, continents on a rotating globe with subsea cables (far side
 dimmed). Click a child to drill in; one more level down is a single pod drawn
 with the leaf-spine view. Breadcrumbs (top-left) and the overview inset
 (bottom-right) step back up. Every view shows live per-child load, so a hot
-building or a cut route is visible from the top.
+building or a cut route is visible from the top. Each view colours only its
+own layer, so when the cluster's bottleneck is another layer (often the GPU
+links inside every pod at the end of a generation) the header names it in
+amber: "▲ bottleneck: GPU links 124%, inside every pod".
 
 ## Pacing (bot, `npm run sim`)
 
@@ -501,22 +519,27 @@ network-bound (u past the knee, utilization < 95%, next ASIC > ×1.1) and never
 goes 2 minutes without a purchase. `tests/generations.test.ts` checks the gate
 moves every generation to 19 and that prices and rates stay finite to 40.
 
-**With scale tiers** (greedy, seed 1, `npx tsx src/sim/tune.ts 18`):
+**With scale tiers, intelligence-driven demand and day/night** (greedy, seed 1,
+`npx tsx src/sim/tune.ts 18`). "Users need" is the share of the whole cluster
+it would take to serve every user at the daily mean, mid-run median:
 
-| Gens | Stage reached | Run length | Cluster at refresh | Longest gap |
-| --- | --- | --- | --- | --- |
-| 1–3 | Leaf-spine | 36:59, 43:52, 33:23 | 421–536 GPUs | 59–78 s |
-| 4–6 | Pods (at 12:37 in gen 4) | 34:21, 25:12, 29:30 | 5.7k–6.7k | 56–95 s |
-| 7–9 | Campus | 25:19, 21:11, 27:25 | 68k–78k | 98–131 s |
-| 10–12 | Region | 27:39, 23:25, 21:33 | 760k–840k | 45–54 s |
-| 13–15 | Continent | 33:45, 27:35, 40:55 | 8.4M–9.2M | 46–68 s (186 s with nothing to buy right before gen 15's refresh) |
-| 16–18 | Planet | 29:18, 31:43, 30:04 | 91M–101M | 62–67 s |
+| Gens | Stage reached | Run length | Cluster at refresh | Users need | Longest gap |
+| --- | --- | --- | --- | --- | --- |
+| 1–3 | Leaf-spine | 37:18, 42:27, 32:44 | 422–536 GPUs | 26–58% | 53–68 s |
+| 4–6 | Pods (at 12:20 in gen 4) | 35:19, 27:32, 28:41 | 5.8k–6.8k | 21–38% | 68–131 s |
+| 7–9 | Campus | 29:14, 22:54, 26:03 | 72k–81k | 19–32% | 50–90 s |
+| 10–12 | Region | 33:03, 27:24, 22:43 | 862k–945k | 22–29% | 72–87 s |
+| 13–15 | Continent | 37:27, 29:24, 37:26 | 9.9M–10.8M | 24–30% | 77–96 s |
+| 16–18 | Planet | 29:28, 31:15, 31:56 | 111M–121M | 19–27% | 75–139 s |
 
-Once a generation can build a stage it already reached before, the bot climbs
-through the old ones in the first seconds (capabilities and money carry the
-early stages); the new stage arrives 0:44–5:41 into the run. The tables above
-this one were measured before scale tiers and are kept for the early-game
-milestones.
+Before intelligence-driven demand, users needed 4% of the cluster at campus
+scale and 0.008% at planet scale. The two gaps over two minutes (gens 6 and
+17) are the bot saving at the afternoon peak and then earning half as much
+overnight. Once a generation can build a stage it already reached before,
+the bot climbs through the old ones in the first seconds (capabilities and
+money carry the early stages); the new stage arrives 0:30–6:21 into the run.
+The tables above this one were measured before scale tiers and are kept for
+the early-game milestones.
 
 Known limits: past generation 19 the tree has ended, so runs shrink (12:30,
 7:33, 5:34 for 20–22). Mid-run, the fabric can still have headroom for a while

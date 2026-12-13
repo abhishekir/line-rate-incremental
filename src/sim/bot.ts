@@ -99,6 +99,9 @@ export interface Snapshot {
   demandRatio: number;
   uPort: number;
   uFabric: number;
+  caps: number;
+  /** Share of the whole cluster needed to serve all demand at the daily mean, without launch hype (uncapped). */
+  needAll: number;
 }
 
 export interface BotResult {
@@ -503,6 +506,8 @@ function snap(s: GameState, run: number): Snapshot {
     demandRatio: N.toNumber(d.servingCapacity) > 0 ? N.toNumber(d.servingDemand) / N.toNumber(d.servingCapacity) : 0,
     uPort: d.uPort,
     uFabric: d.uFabric,
+    caps: s.caps,
+    needAll: d.servePerGpu > 0 && d.gpus > 0 ? N.toNumber(d.servingDemand) / (1 + s.hype) / d.dayFactor / (d.servePerGpu * d.gpus) : 0,
   };
 }
 

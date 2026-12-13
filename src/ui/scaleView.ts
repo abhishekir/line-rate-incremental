@@ -240,7 +240,12 @@ export class ScaleOverview {
     ctx.textAlign = 'right';
     ctx.fillStyle = '#56636f';
     ctx.font = `10px ${MONO}`;
-    if (!path.length) ctx.fillText('click a group to look inside', w - 12, 16);
+    // This view colours one layer; when the cluster's bottleneck is another one, say where.
+    const elsewhere = bottleneckElsewhere(d, info.level);
+    if (elsewhere) {
+      ctx.fillStyle = '#ffb547';
+      ctx.fillText(`▲ bottleneck: ${elsewhere}`, w - 12, 16);
+    } else if (!path.length) ctx.fillText('click a group to look inside', w - 12, 16);
     // Legend
     const lx = w - 176;
     const ly = h - 10;
@@ -874,6 +879,18 @@ export class ScaleOverview {
     void s;
     return null;
   }
+}
+
+/** The cluster's bottleneck, when it is not the layer this view draws. */
+function bottleneckElsewhere(d: Derived, viewLevel: number): string | null {
+  if (d.bottleneck === 'compute') return null;
+  if (d.bottleneck === 'ports') return `GPU links ${pct(d.uPort)}, inside every pod`;
+  const L = d.hotLevel;
+  if (L === viewLevel) return null;
+  const hot = d.layers.find((l) => l.level === L);
+  if (!hot) return null;
+  if (L <= 1) return `leaf uplinks ${pct(hot.u)}, inside every pod`;
+  return `${UPPER_LAYERS[L - 2].child} uplinks ${pct(hot.u)}`;
 }
 
 function planeBlurb(level: number): string {

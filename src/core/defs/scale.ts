@@ -126,3 +126,13 @@ export function portItem(stage: number): string {
 export function cutsPossible(s: GameState): boolean {
   return s.fabric.stage >= 6;
 }
+
+/**
+ * Demand multiplier for a model with `caps` capabilities: each capability that
+ * unlocks a bigger fabric stage (stageCaps) brings the users to fill it.
+ */
+export function demandTierMult(caps: number): number {
+  let t = 0;
+  while (t + 3 <= K.scale.maxStage && caps >= stageCaps(t + 3)) t++;
+  return K.scale.tierDemand[Math.min(t, K.scale.tierDemand.length - 1)];
+}

@@ -1,6 +1,6 @@
 import { K } from './constants';
 import { designFx } from './defs/designs';
-import { topLevel, upperModules } from './defs/scale';
+import { demandTierMult, topLevel, upperModules } from './defs/scale';
 import { CAPABILITIES } from './defs/capabilities';
 import { FX } from './defs/upgrades';
 import { congestionFactor, lossAt, optimalUtilization } from './formulas';
@@ -120,6 +120,10 @@ export interface Derived {
   servingUnmet: number;
   /** Serving share that would exactly meet demand. */
   shareNeeded: number;
+  /** In-game hour (0–24): demand follows the day. */
+  hour: number;
+  /** Day/night multiplier on demand (1 ± swing). */
+  dayFactor: number;
   pricePerToken: Num;
   income: Num;
 }
@@ -132,6 +136,13 @@ export function capIncomeMult(caps: number): number {
   let m = 1;
   for (let i = 0; i < caps && i < CAPABILITIES.length; i++) m *= CAPABILITIES[i].incomeMult;
   return m;
+}
+
+/** In-game hour (0–24) and the day/night multiplier on user demand. */
+export function timeOfDay(s: GameState): { hour: number; factor: number } {
+  const D = K.serving.day;
+  const hour = (((D.startHour + (24 * s.totalTime) / D.period) % 24) + 24) % 24;
+  return { hour, factor: 1 + D.swing * Math.cos((2 * Math.PI * (hour - D.peakHour)) / 24) };
 }
 
 export function capDemandMult(caps: number): number {
@@ -294,10 +305,13 @@ export function derive(s: GameState): Derived {
   // KV transfers over a congested fabric delay first tokens: serving slows with it.
   const servePerGpu = decodePerGpu * (kvOnFabric ? delivered : 1);
   const servingCap = nServe * servePerGpu;
+  const day = timeOfDay(s);
   const userDemand = servingUnlocked
     ? K.serving.demand.d0 *
       Math.pow(8 / loss, K.serving.demand.q) *
       capDemandMult(s.caps) *
+      demandTierMult(s.caps) *
+      day.factor *
       (1 + s.hype)
     : 0;
   const served = Math.min(servingCap, userDemand);
@@ -356,6 +370,8 @@ export function derive(s: GameState): Derived {
     servingIdle,
     servingUnmet,
     shareNeeded,
+    hour: day.hour,
+    dayFactor: day.factor,
     pricePerToken,
     income,
   };
