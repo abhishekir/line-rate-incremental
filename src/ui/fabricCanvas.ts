@@ -273,6 +273,8 @@ export class FabricView {
         ctx.clearRect(0, 0, w, h);
         if (this.mouse && !this.pinned) this.scaleHit = this.overview.hitTest(this.mouse.x, this.mouse.y);
         this.overview.render(ctx, s, d, this.nav, w, h, this.time, this.theme, this.scaleHit);
+        // Hit-test again against the layout just drawn: after a drill the old one is stale.
+        if (this.mouse && !this.pinned) this.scaleHit = this.overview.hitTest(this.mouse.x, this.mouse.y);
         this.updateScaleTip(s, d);
         return;
       }

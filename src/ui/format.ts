@@ -41,6 +41,9 @@ export function signedPct(x: number): string {
   if (!Number.isFinite(x)) return '';
   const p = x * 100;
   const a = Math.abs(p);
-  const s = a >= 100 ? a.toFixed(0) : a >= 10 ? a.toFixed(0) : a.toFixed(1);
-  return `${p >= 0 ? '+' : '−'}${s}%`;
+  const sign = p >= 0 ? '+' : '−';
+  // Small changes keep two decimals; tinier ones say so rather than round to 0.
+  if (a > 0 && a < 0.01) return `${sign}<0.01%`;
+  const s = a >= 10 ? a.toFixed(0) : a >= 0.1 ? a.toFixed(1) : a.toFixed(2);
+  return `${sign}${s}%`;
 }
