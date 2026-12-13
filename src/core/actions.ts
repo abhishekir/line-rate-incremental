@@ -72,9 +72,12 @@ export function bulkCost(s: GameState, id: string, count: number): Num {
 /** Buy up to `count` of an upgrade. Returns how many were bought. */
 export function buy(s: GameState, id: string, count = 1, events?: EventSink): number {
   let bought = 0;
+  let name: string | undefined;
   for (let i = 0; i < count; i++) {
     if (!canBuy(s, id)) break;
     const def = UPGRADE_BY_ID[id];
+    // A tier's name describes the next step, so read it before buying.
+    if (def.kind === 'tier') name = def.name(s);
     const cost = def.cost(s);
     s.money = N.sub(s.money, cost);
     // A GPU purchase is a lot of gpuUnit GPUs; everything else counts purchases.
@@ -91,7 +94,7 @@ export function buy(s: GameState, id: string, count = 1, events?: EventSink): nu
   }
   if (bought > 0) {
     s.stats.purchases += bought;
-    emit(events, { type: 'purchase', id, count: bought });
+    emit(events, { type: 'purchase', id, count: bought, name });
   }
   return bought;
 }
@@ -105,6 +108,34 @@ export function setServingShare(s: GameState, share: number): void {
   const x = Math.min(1, Math.max(0, share));
   s.servingShare = x;
   s.servingMax = x;
+}
+
+/**
+ * "Fit training to fabric": the serving share that trains as many GPUs as the
+ * fabric carries at its congestion optimum. Every switching layer is checked
+ * with the sim's own load model, so an upper layer that runs hotter than the
+ * leaves sets the answer. Null when the fabric is not the bottleneck.
+ */
+export function fitServingShare(s: GameState, lo = 0.05, hi = 0.95): number | null {
+  const d = derive(s);
+  if (s.caps < 1 || d.gpus <= 0 || d.bottleneck !== 'fabric') return null;
+  const load = (x: number) => derive({ ...s, servingShare: x }).uFabric;
+  const target = d.uOpt;
+  const atLo = load(lo);
+  const atHi = load(hi);
+  // Serving loads the fabric at least as much as training: train with everything.
+  if (atLo <= atHi || atLo <= target) return lo;
+  // Not even mostly serving gets it down: serve as much as the split allows.
+  if (atHi > target) return hi;
+  // Load falls as serving rises: find the smallest share that meets the target.
+  let a = lo;
+  let b = hi;
+  for (let i = 0; i < 40; i++) {
+    const m = (a + b) / 2;
+    if (load(m) > target) a = m;
+    else b = m;
+  }
+  return b;
 }
 
 export function autoscalerActive(s: GameState): boolean {

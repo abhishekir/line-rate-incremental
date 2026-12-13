@@ -1,6 +1,7 @@
 export type GameEvent =
   | { type: 'capability'; index: number }
-  | { type: 'purchase'; id: string; count: number }
+  /** `name`: what a tier upgrade was called when bought (its name moves on afterwards). */
+  | { type: 'purchase'; id: string; count: number; name?: string }
   | { type: 'elephantSpawn' }
   | { type: 'elephantKilled'; bounty: number }
   | { type: 'elephantExpired' }

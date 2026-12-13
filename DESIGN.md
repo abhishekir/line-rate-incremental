@@ -432,6 +432,13 @@ the reference except In-network reduction late.
   modules and the old serving upgrade to batching/KV-cache levels. v2 → v3 maps
   optics to the new speed list by Gbps, gives generation g accelerator level
   g − 2, sets M = 3^(g−1) and adds placeholder history records.
+* **One tab writes the save** (`src/ui/tabGuard.ts`). Opening the game claims
+  `line-rate-save-owner`; the tab that owned it saves its latest state once and
+  stops behind an "Open in another tab" dialog, and the new tab reloads from
+  that hand-off if it is newer than what it loaded. "Play here" takes the save
+  back the same way. A tab also never writes over a save newer than the one it
+  last loaded or wrote, so a tab it can't coordinate with (an older version of
+  the game) stops it instead of being overwritten.
 * Offline: elapsed wall time (capped at 8 h) is simulated with the same `step()`
   in 1 s chunks. Tests check it matches live 60 fps ticking within 1%. Without
   the scheduler, offline time only earns serving income.

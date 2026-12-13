@@ -40,6 +40,7 @@ import {
   startLinkTier,
   tierLabel,
   SAVE_KEY,
+  fitServingShare,
   serialize,
   autoscalerActive,
   setServingShare,
@@ -68,7 +69,11 @@ import { FabricView, utilColor } from './fabricCanvas';
 import { duration, fmt, money, pct } from './format';
 import { drawLossChart, setChartTheme } from './lossChart';
 import { Shop } from './shop';
+import { TabGuard } from './tabGuard';
 import { alpha, applyTheme, themeFor } from './themes';
+
+/** Which tab owns the save (see tabGuard.ts). */
+const OWNER_KEY = `${SAVE_KEY}-owner`;
 
 /** Oversubscription as "2:1". */
 function ratio(r: number): string {
@@ -103,10 +108,22 @@ export class App {
   private toasts!: HTMLElement;
   private reported = new Set<string>();
   private sliderDragging = false;
+  private guard!: TabGuard;
+  /** Another tab owns the save: this one stopped. */
+  private paused = false;
 
   constructor(private root: HTMLElement) {
     const loaded = this.load();
     this.s = loaded.state;
+    this.guard = new TabGuard(localStorage, { save: SAVE_KEY, owner: OWNER_KEY }, {
+      flush: () => this.save(),
+      stale: () => this.showElsewhere(),
+      newer: () => location.reload(),
+    });
+    this.guard.start(loaded.savedAt);
+    window.addEventListener('storage', (e) => {
+      if (e.storageArea === localStorage) this.guard.event(e.key, e.newValue);
+    });
     this.build();
     if (loaded.savedAt) {
       const away = (Date.now() - loaded.savedAt) / 1000;
@@ -144,13 +161,53 @@ export class App {
     return { state: initialState((Math.random() * 2 ** 32) >>> 0), savedAt: 0 };
   }
 
+  /** Write the save, unless another tab owns it or has saved newer progress. */
   save(): void {
+    if (!this.guard.canWrite()) return;
     try {
-      localStorage.setItem(SAVE_KEY, serialize(this.s, Date.now()));
+      const at = this.guard.nextSavedAt();
+      localStorage.setItem(SAVE_KEY, serialize(this.s, at));
+      this.guard.wrote(at);
       this.lastSave = Date.now();
     } catch (err) {
       console.error('Autosave failed', err);
     }
+  }
+
+  /** The game is open in another tab, which now owns the save: stop here. */
+  private showElsewhere(): void {
+    this.paused = true;
+    for (const m of document.querySelectorAll('.modal-back')) m.remove();
+    const play = h('button.btn.primary', { onclick: () => this.playHere() }, 'Play here') as HTMLButtonElement;
+    document.body.append(
+      h(
+        'div.modal-back',
+        {},
+        h(
+          'div.modal',
+          {},
+          h('h2', {}, 'Open in another tab'),
+          h('p', {}, 'Line Rate is running in another tab, and that tab is saving your progress. This one has stopped so it can never overwrite newer progress.'),
+          h('div.row', {}, play),
+        ),
+      ),
+    );
+    play.focus();
+  }
+
+  /** Take the save back: the other tab writes its latest state, then this one reloads from it. */
+  private playHere(): void {
+    let done = false;
+    const go = () => {
+      if (done) return;
+      done = true;
+      location.reload();
+    };
+    window.addEventListener('storage', (e) => {
+      if (e.key === SAVE_KEY) go();
+    });
+    this.guard.claim();
+    setTimeout(go, 600);
   }
 
   // ------------------------------------------------------------ main loop
@@ -158,6 +215,10 @@ export class App {
   private frame(now: number): void {
     let dt = (now - this.last) / 1000;
     this.last = now;
+    if (this.paused) {
+      requestAnimationFrame((t) => this.frame(t));
+      return;
+    }
     if (dt < 0) dt = 0;
     const events: GameEvent[] = [];
     if (dt > 5) {
@@ -215,8 +276,11 @@ export class App {
   }
 
   private onKey(e: KeyboardEvent): void {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    const t = e.target;
+    if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement) return;
     if (document.querySelector('.modal-back')) return;
+    // Space on a focused button or link presses that control, not "train".
+    if (e.key === ' ' && t instanceof HTMLElement && t.closest('button, a[href], summary, [role="button"]')) return;
     if ((e.key === ' ' || e.key === 't') && level(this.s, 'scheduler') === 0) {
       e.preventDefault();
       this.train();
@@ -226,15 +290,8 @@ export class App {
   }
 
   private fitToFabric(): void {
-    // Serving share that drives the hottest uplink exactly to the congestion optimum.
-    const d = this.d;
-    if (d.gpus <= 0 || d.bottleneck !== 'fabric') return;
-    const hot = Math.min(d.gpus, d.portsPerSwitch);
-    const perGpu = (d.uOpt * d.switchUplinkCap) / (1 + d.imbalance) / hot; // allowed load per GPU
-    const g = d.gpuRate;
-    const kv = d.nServe > 0 ? (d.fabricLoadPerGpu - (1 - this.s.servingShare) * g) / Math.max(1e-9, this.s.servingShare) : 0;
-    const share = g > kv ? (g - perGpu) / (g - kv) : 0.95;
-    setServingShare(this.s, Math.min(0.95, Math.max(0.05, share)));
+    const share = fitServingShare(this.s);
+    if (share !== null) setServingShare(this.s, share);
   }
 
   // ------------------------------------------------------------ events
@@ -280,7 +337,7 @@ export class App {
           break;
         case 'purchase': {
           const def = UPGRADE_BY_ID[e.id];
-          if (def.kind === 'tier') this.log('', `Bought ${this.lastName(e.id)}.`);
+          if (def.kind === 'tier') this.log('', `Bought ${e.name ?? def.name(this.s)}.`);
           break;
         }
         case 'prestige':
@@ -312,12 +369,6 @@ export class App {
           break;
       }
     }
-  }
-
-  private lastName(id: string): string {
-    const def = UPGRADE_BY_ID[id];
-    const t = { ...this.s, levels: { ...this.s.levels, [id]: level(this.s, id) - 1 } } as GameState;
-    return def.name(t);
   }
 
   private toast(kind: string, title: string, body: string, reveals: string, ms: number): void {
