@@ -471,6 +471,41 @@ input[type='range'] {
   pointer-events: none;
   transition: left 0.4s;
 }
+.day-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.day-clock {
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.day-curve {
+  flex: 1;
+  min-width: 60px;
+  height: 26px;
+  overflow: visible;
+}
+.day-curve .night {
+  fill: #ffffff08;
+}
+.day-curve path {
+  fill: none;
+  stroke: var(--serve);
+  stroke-width: 1.5;
+  opacity: 0.7;
+  vector-effect: non-scaling-stroke;
+}
+.day-curve circle {
+  fill: #e8e4ff;
+  stroke: var(--serve);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 4px var(--serve));
+}
 .slider-label {
   font-size: 11px;
   color: var(--muted);
