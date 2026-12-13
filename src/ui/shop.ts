@@ -211,7 +211,7 @@ function effectNodes(s: GameState, def: UpgradeDef): Node[] {
   if (!p) return [];
   const out: Node[] = [];
   const part = (val: number, label: string) => {
-    if (!Number.isFinite(val) || Math.abs(val) < 0.0005) return;
+    if (!Number.isFinite(val) || Math.abs(val) < 1e-7) return;
     out.push(h(`span.${val > 0 ? 'up' : 'down'}`, {}, `${signedPct(val)} ${label}`));
     out.push(document.createTextNode(' '));
   };
@@ -221,7 +221,7 @@ function effectNodes(s: GameState, def: UpgradeDef): Node[] {
   }
   if (level(s, 'scheduler') > 0 || def.id !== 'scheduler') part(p.dTok, 'tok/s');
   part(p.dInc, '$/s');
-  if (!out.length && def.id === 'gpu') out.push(h('span.down', {}, 'no gain: fabric saturated'));
+  if (!out.length && def.id === 'gpu') out.push(h('span.down', {}, 'no gain right now'));
   else if (!out.length && (def.category === 'efficiency' || def.id === 'optics' || def.id === 'fabricModule' || def.id === 'spine')) {
     out.push(document.createTextNode(def.id === 'hashing' ? 'helps when ECMP is the bottleneck' : 'helps when network-bound'));
   } else if (!out.length && def.category === 'serving') {

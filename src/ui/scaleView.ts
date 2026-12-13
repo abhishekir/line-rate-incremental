@@ -819,6 +819,10 @@ export class ScaleOverview {
     const childName = titleCase(ly.child);
     const speed = linkLabel(d.linkSpeed);
     const perPlane = info.childPorts / 8;
+    // A hit from the previous view (just drilled in or out) may point past this one.
+    const child = (i: number) => L.children[i];
+    if ((hit.type === 'child' && !child(hit.i)) || (hit.type === 'plane' && !L.planes[hit.i])) return null;
+    if (hit.type === 'link' && (!child(hit.child) || !L.planes[hit.plane])) return null;
     switch (hit.type) {
       case 'crumb':
         return ['Go back up', 'Click to return to this level.'];

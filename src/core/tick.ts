@@ -167,7 +167,8 @@ export function autoscale(s: GameState): void {
     const d = derive(s);
     x = Math.min(cap, Math.max(0, d.shareNeeded * K.serving.autoscaleHeadroom));
   }
-  s.servingShare = Math.round(x * 1000) / 1000;
+  // Four significant digits, not 0.1% steps: a huge cluster can need 0.01% of its GPUs.
+  s.servingShare = x > 0 ? Number(x.toPrecision(4)) : 0;
 }
 
 /** Keep ports ahead of GPUs and uplinks ahead of demand, spending at most half the bank per buy. */

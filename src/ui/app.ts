@@ -101,6 +101,7 @@ export class App {
   private el: Record<string, HTMLElement> = {};
   private logList!: HTMLElement;
   private toasts!: HTMLElement;
+  private reported = new Set<string>();
   private sliderDragging = false;
 
   constructor(private root: HTMLElement) {
@@ -170,10 +171,19 @@ export class App {
     this.d = derive(this.s);
     this.clickPulse = Math.max(0, this.clickPulse - dt * 1.8);
     this.fabric.clickPulse = this.clickPulse;
-    this.fabric.render(this.s, this.d, Math.min(dt, 0.1));
-    if (now - this.lastUi > 100) {
-      this.lastUi = now;
-      this.updateUi(now);
+    // A drawing bug must never stop the game: report it once and keep ticking.
+    try {
+      this.fabric.render(this.s, this.d, Math.min(dt, 0.1));
+      if (now - this.lastUi > 100) {
+        this.lastUi = now;
+        this.updateUi(now);
+      }
+    } catch (err) {
+      const msg = String((err as Error)?.stack ?? err);
+      if (!this.reported.has(msg)) {
+        this.reported.add(msg);
+        console.error('UI error (the game keeps running):', err);
+      }
     }
     requestAnimationFrame((t) => this.frame(t));
   }
