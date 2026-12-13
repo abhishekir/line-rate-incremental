@@ -29,7 +29,8 @@ export type ScaleHit =
   | { type: 'plane'; i: number }
   | { type: 'link'; child: number; plane: number }
   | { type: 'crumb'; depth: number }
-  | { type: 'inset' };
+  | { type: 'inset' }
+  | { type: 'north' };
 
 /** Where a view sits in the hierarchy. */
 export interface ViewInfo {
@@ -100,6 +101,176 @@ export function crumbLabels(s: GameState, path: number[]): string[] {
   return out;
 }
 
+/** What sits above a drilled-in node: its uplinks to the planes one level up. */
+export interface North {
+  /** Plane level the uplinks reach (2 = super-spines, …). */
+  level: number;
+  planes: number;
+  /** Index of the dark plane, or -1. */
+  dark: number;
+  /** Load on this node's uplinks. */
+  u: number;
+  /** Other children of the parent with GPUs. */
+  others: number;
+  child: string;
+  module: string;
+  abbr: string;
+  /** Links from this node to each plane. */
+  perPlane: number;
+  /** Share of this node's traffic that climbs. */
+  cross: number;
+}
+
+/**
+ * Uplink load of each child of a node: the fullest child carries the layer's
+ * hottest load and the others a hashed share of it (as drawn in the parent view).
+ */
+export function childLoads(s: GameState, d: Derived, info: ViewInfo, layer: LayerLoad | null): number[] {
+  const n = info.children;
+  const cp = info.childPorts;
+  const imb = layer?.imbalance ?? 0;
+  const uFull = layer?.u ?? 0;
+  const z = Array.from({ length: n }, (_, k) => hash01(s.fabric.hashSeed + info.level * 7919, info.offset / cp + k));
+  const gpus = Array.from({ length: n }, (_, k) => Math.max(0, Math.min(cp, info.nodeGpus - k * cp)));
+  let hottest = -1;
+  gpus.forEach((g, k) => {
+    if (g >= cp && (hottest < 0 || z[k] > z[hottest])) hottest = k;
+  });
+  if (hottest < 0) hottest = 0;
+  const fullest = Math.max(1, Math.min(cp, d.gpus));
+  return gpus.map((g, k) => {
+    if (g <= 0) return 0;
+    const spread = k === hottest ? 1 : (1 + imb * z[k]) / (1 + imb);
+    return uFull * (g / fullest) * spread;
+  });
+}
+
+/** The northbound side of the node a drill path names; null at the top. */
+export function northOf(s: GameState, d: Derived, path: number[]): North | null {
+  if (!path.length) return null;
+  const { info: p, path: ok } = viewInfo(s, d.gpus, path.slice(0, -1));
+  if (ok.length !== path.length - 1 || p.level < 2) return null;
+  const layer = d.layers.find((l) => l.level === p.level) ?? null;
+  const k = path[path.length - 1];
+  const ly = UPPER_LAYERS[p.level - 2];
+  return {
+    level: p.level,
+    planes: layer?.modules ?? 0,
+    dark: s.failure && (s.failure.level ?? 1) === p.level ? s.failure.module : -1,
+    u: childLoads(s, d, p, layer)[k] ?? 0,
+    others: Math.max(0, Math.ceil(p.nodeGpus / p.childPorts) - 1),
+    child: ly.child,
+    module: ly.module,
+    abbr: ly.abbr,
+    perPlane: p.childPorts / 8,
+    cross: layer?.cross ?? 0,
+  };
+}
+
+/** Height the northbound band takes at the top of a view. */
+export const NORTH_H = 24;
+
+/**
+ * The northbound band: the parent's planes as chips along the top, and this
+ * view's top-level switches wired up to them. Returns its hit box.
+ */
+export function drawNorthBand(
+  ctx: CanvasRenderingContext2D,
+  n: North,
+  anchors: [number, number][],
+  w: number,
+  time: number,
+  theme: Theme,
+  hot: boolean,
+): Box {
+  const y = 38;
+  const box: Box = { x: 8, y, w: w - 16, h: 20 };
+  ctx.fillStyle = hot ? 'rgba(120,170,220,0.10)' : 'rgba(120,170,220,0.05)';
+  roundRect(ctx, box.x, box.y, box.w, box.h, 5);
+  ctx.fill();
+  ctx.font = `10px ${MONO}`;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = theme.accent;
+  const head = '▲ NORTH';
+  ctx.fillText(head, 14, y + 14);
+  let x = 14 + ctx.measureText(head).width;
+  ctx.fillStyle = '#7f8d9a';
+  let what = n.planes
+    ? ` · ${n.planes} ${plural(lowerFirst(n.module), n.planes)} → ${n.others ? `${n.others} other ${plural(n.child, n.others)}` : `no other ${plural(n.child)} yet`}`
+    : ` · no ${plural(lowerFirst(n.module))} yet: this ${n.child} is cut off`;
+  let load = n.planes ? `uplinks ${pct(n.u)}` : '';
+  if (x + ctx.measureText(what).width + 14 + n.planes * 6 > w - 22 - ctx.measureText(load).width) {
+    // Narrow: the short form.
+    what = n.planes ? ` · ${n.planes} ${n.abbr} → ${n.others} ${plural(n.child, n.others)}` : ' · cut off';
+    load = n.planes ? pct(n.u) : '';
+  }
+  ctx.fillText(what, x, y + 14);
+  x += ctx.measureText(what).width + 14;
+  // Load, right-aligned.
+  ctx.textAlign = 'right';
+  ctx.fillStyle = n.planes ? utilColor(Math.max(0.3, n.u), 1) : '#56636f';
+  ctx.fillText(load, w - 14, y + 14);
+  const x1 = w - 22 - ctx.measureText(load).width;
+  // Plane chips between the label and the load, when they fit.
+  const chips: number[] = [];
+  const room = (x1 - x) / Math.max(1, n.planes) >= 6;
+  const cw = n.planes && room ? Math.min(34, (x1 - x) / n.planes) : 0;
+  const cx0 = x + Math.max(0, (x1 - x - cw * n.planes) / 2);
+  for (let i = 0; i < (room ? n.planes : 0); i++) {
+    const bx = cx0 + i * cw;
+    const dark = i === n.dark;
+    ctx.fillStyle = dark ? 'rgba(255,60,60,0.25)' : theme.panel2;
+    roundRect(ctx, bx + 1, y + 4, cw - 2, 12, 2);
+    ctx.fill();
+    ctx.strokeStyle = dark ? '#ff5d5d' : utilColor(Math.max(0.25, n.u), 0.8);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    if (cw >= 26) {
+      ctx.fillStyle = dark ? '#ffb3b3' : '#8a98a6';
+      ctx.font = `8px ${MONO}`;
+      ctx.textAlign = 'center';
+      ctx.fillText(`${n.abbr}${i + 1}`, bx + cw / 2, y + 13);
+    }
+    chips.push(bx + cw / 2);
+  }
+  // Uplinks: each top switch of this view climbs to the chip row.
+  const live = n.planes > 0 && n.others > 0;
+  anchors.forEach(([ax, ay], i) => {
+    const tx = chips.length ? chips[Math.round((i * (chips.length - 1)) / Math.max(1, anchors.length - 1))] : ax;
+    if (live) {
+      ctx.strokeStyle = utilColor(Math.max(0.05, n.u), hot ? 0.95 : 0.6);
+      ctx.lineWidth = 1 + Math.min(1.5, n.u);
+      ctx.setLineDash([5, 4]);
+      ctx.lineDashOffset = -time * (12 + 30 * Math.min(1.5, n.u));
+    } else {
+      ctx.strokeStyle = 'rgba(42,55,69,0.6)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 4]);
+    }
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(tx, y + 17);
+    ctx.stroke();
+  });
+  ctx.setLineDash([]);
+  ctx.lineDashOffset = 0;
+  return box;
+}
+
+/** A small label on a dark pill, so it reads over links. */
+export function pill(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, color: string, align: 'left' | 'right' = 'left'): Box {
+  ctx.font = `9px ${MONO}`;
+  const tw = ctx.measureText(text).width;
+  const bx = align === 'left' ? x : x - tw - 10;
+  ctx.fillStyle = 'rgba(10,14,19,0.82)';
+  roundRect(ctx, bx, y - 9, tw + 10, 13, 4);
+  ctx.fill();
+  ctx.fillStyle = color;
+  ctx.textAlign = 'left';
+  ctx.fillText(text, bx + 5, y);
+  return { x: bx, y: y - 9, w: tw + 10, h: 13 };
+}
+
 interface Child {
   box: Box;
   /** Anchor for links. */
@@ -125,6 +296,8 @@ interface Layout {
   children: Child[];
   planes: Plane[];
   style: 'columns' | 'hub' | 'routes' | 'globe';
+  /** Top of the drawing area (below the header and the northbound band). */
+  top: number;
 }
 
 export class ScaleOverview {
@@ -133,6 +306,8 @@ export class ScaleOverview {
   private inset: Box | null = null;
   private info: ViewInfo | null = null;
   private layer: LayerLoad | null = null;
+  private north: North | null = null;
+  private northBox: Box | null = null;
 
   /** Breadcrumb boxes drawn last frame (also used in pod view). */
   crumbHit(x: number, y: number): number | null {
@@ -145,9 +320,10 @@ export class ScaleOverview {
   }
 
   /** Draw the breadcrumb trail; returns its right edge. */
-  drawCrumbs(ctx: CanvasRenderingContext2D, s: GameState, path: number[], x: number, y: number, theme: Theme): number {
+  drawCrumbs(ctx: CanvasRenderingContext2D, s: GameState, path: number[], x: number, y: number, theme: Theme, extra?: string): number {
     this.crumbs = [];
     const labels = crumbLabels(s, path);
+    if (extra) labels.push(extra);
     ctx.font = `11px ${MONO}`;
     ctx.textAlign = 'left';
     labels.forEach((lab, i) => {
@@ -222,30 +398,37 @@ export class ScaleOverview {
     this.info = info;
     const layer = d.layers.find((l) => l.level === info.level) ?? null;
     this.layer = layer;
-    const L = (this.layout = this.buildLayout(s, d, info, layer, w, h, time));
+    const north = (this.north = northOf(s, d, path));
+    const L = (this.layout = this.buildLayout(s, d, info, layer, w, h, time, north ? 44 + NORTH_H : 44));
 
     this.drawBackground(ctx, L, info, w, h, time, theme);
+    this.northBox = north ? drawNorthBand(ctx, north, this.northAnchors(L), w, time, theme, hover?.type === 'north') : null;
     this.drawLinks(ctx, L, layer, time, hover);
     this.drawPlanes(ctx, L, info, layer, theme, hover);
     this.drawChildren(ctx, L, info, theme, time, hover);
+    if (L.style === 'columns' && L.planes.length && L.children.length) {
+      // Southbound: what each plane wires down to every child.
+      const pb = L.planes[0].box;
+      const cy = Math.min(...L.children.map((c) => c.box.y));
+      const ly = UPPER_LAYERS[info.level - 2];
+      pill(ctx, `▼ SOUTH · ${fmtCount(info.childPorts / 8)} × ${linkLabel(d.linkSpeed)} from each plane to each ${ly.child}`, 14, (pb.y + pb.h + cy) / 2 + 3, '#7f8d9a');
+    }
 
     // Header: breadcrumb, then a summary line.
     const right = this.drawCrumbs(ctx, s, path, 12, 16, theme);
     ctx.fillStyle = '#56636f';
     ctx.font = `10px ${MONO}`;
     ctx.textAlign = 'left';
-    ctx.fillText(`  · ${linkLabel(d.linkSpeed)} links`, right, 16);
+    // This view colours one layer; when the cluster's bottleneck is another one, say where.
+    const elsewhere = bottleneckElsewhere(d, info.level);
+    const tail = elsewhere ? `▲ bottleneck: ${elsewhere}` : !path.length ? 'click a group to look inside' : '';
+    const speed = `  · ${linkLabel(d.linkSpeed)} links`;
+    if (right + ctx.measureText(speed).width < w - 24 - ctx.measureText(tail).width) ctx.fillText(speed, right, 16);
     ctx.fillText(this.note(s, d, info, layer), 12, 30);
     this.drawInset(ctx, s, d, path, w, h, theme);
     ctx.textAlign = 'right';
-    ctx.fillStyle = '#56636f';
-    ctx.font = `10px ${MONO}`;
-    // This view colours one layer; when the cluster's bottleneck is another one, say where.
-    const elsewhere = bottleneckElsewhere(d, info.level);
-    if (elsewhere) {
-      ctx.fillStyle = '#ffb547';
-      ctx.fillText(`▲ bottleneck: ${elsewhere}`, w - 12, 16);
-    } else if (!path.length) ctx.fillText('click a group to look inside', w - 12, 16);
+    ctx.fillStyle = elsewhere ? '#ffb547' : '#56636f';
+    ctx.fillText(tail, w - 12, 16);
     // Legend
     const lx = w - 176;
     const ly = h - 10;
@@ -277,32 +460,20 @@ export class ScaleOverview {
 
   // ------------------------------------------------------------------ layout
 
-  private buildLayout(s: GameState, d: Derived, info: ViewInfo, layer: LayerLoad | null, w: number, h: number, time: number): Layout {
+  private buildLayout(s: GameState, d: Derived, info: ViewInfo, layer: LayerLoad | null, w: number, h: number, time: number, top: number): Layout {
     const n = info.children;
     const cp = info.childPorts;
-    const imb = layer?.imbalance ?? 0;
-    const uFull = layer?.u ?? 0;
     // Visual ECMP spread: the hottest full child carries layer.u, the rest less.
-    const z = Array.from({ length: n }, (_, k) => hash01(s.fabric.hashSeed + info.level * 7919, info.offset / cp + k));
-    let hottest = -1;
+    const us = childLoads(s, d, info, layer);
     const kids: Child[] = [];
     for (let k = 0; k < n; k++) {
       const g = Math.max(0, Math.min(cp, info.nodeGpus - k * cp));
-      kids.push({ box: { x: 0, y: 0, w: 0, h: 0 }, ax: 0, ay: 0, gpus: g, fill: g / cp, u: 0, visible: true });
-      if (g >= cp && (hottest < 0 || z[k] > z[hottest])) hottest = k;
+      kids.push({ box: { x: 0, y: 0, w: 0, h: 0 }, ax: 0, ay: 0, gpus: g, fill: g / cp, u: us[k], visible: true });
     }
-    if (hottest < 0) hottest = 0;
-    const fullest = Math.max(1, Math.min(cp, d.gpus));
-    kids.forEach((c, k) => {
-      if (c.gpus <= 0) return;
-      const spread = k === hottest ? 1 : (1 + imb * z[k]) / (1 + imb);
-      c.u = uFull * (c.gpus / fullest) * spread;
-    });
     const planesN = Math.max(0, layer?.modules ?? 0);
     const darkIdx = s.failure && (s.failure.level ?? 1) === info.level ? s.failure.module : -1;
     const planes: Plane[] = Array.from({ length: planesN }, (_, i) => ({ box: { x: 0, y: 0, w: 0, h: 0 }, ax: 0, ay: 0, dark: i === darkIdx }));
 
-    const top = 44;
     const bottom = h - 22;
     if (info.level <= 3) {
       // Columns: planes in a row on top, children in a grid below.
@@ -329,7 +500,7 @@ export class ScaleOverview {
         c.ax = x + bw / 2;
         c.ay = y;
       });
-      return { children: kids, planes, style: 'columns' };
+      return { children: kids, planes, style: 'columns', top };
     }
     if (info.level === 4) {
       // A metro: campuses around a ring, DCI line systems as hubs in the middle.
@@ -355,7 +526,7 @@ export class ScaleOverview {
         p.ax = x;
         p.ay = y;
       });
-      return { children: kids, planes, style: 'hub' };
+      return { children: kids, planes, style: 'hub', top };
     }
     if (info.level === 5) {
       // A continent: regions scattered over the land, long-haul routes threading them.
@@ -385,7 +556,7 @@ export class ScaleOverview {
         p.ax = p.box.x + 20;
         p.ay = p.box.y;
       });
-      return { children: kids, planes, style: 'routes' };
+      return { children: kids, planes, style: 'routes', top };
     }
     // The planet: continents on a turning globe, subsea cables between them.
     const R = Math.min(w * 0.3, (bottom - top) * 0.46);
@@ -432,7 +603,7 @@ export class ScaleOverview {
       p.ax = p.box.x + 20;
       p.ay = p.box.y;
     });
-    return { children: kids, planes, style: 'globe' };
+    return { children: kids, planes, style: 'globe', top };
   }
 
   // ------------------------------------------------------------------ drawing
@@ -443,11 +614,11 @@ export class ScaleOverview {
       ctx.lineWidth = 1;
       for (let x = 10; x < w; x += 26) {
         ctx.beginPath();
-        ctx.moveTo(x, 40);
+        ctx.moveTo(x, L.top - 4);
         ctx.lineTo(x, h - 20);
         ctx.stroke();
       }
-      for (let y = 40; y < h - 20; y += 26) {
+      for (let y = L.top - 4; y < h - 20; y += 26) {
         ctx.beginPath();
         ctx.moveTo(10, y);
         ctx.lineTo(w - 10, y);
@@ -456,15 +627,15 @@ export class ScaleOverview {
       ctx.strokeStyle = 'rgba(120,150,180,0.18)';
       ctx.setLineDash([4, 6]);
       ctx.beginPath();
-      ctx.ellipse(w / 2, (44 + h - 22) / 2 + 6, w * 0.4, (h - 66) * 0.38, 0, 0, Math.PI * 2);
+      ctx.ellipse(w / 2, (L.top + h - 22) / 2 + 6, w * 0.4, (h - 22 - L.top) * 0.38, 0, 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
     } else if (L.style === 'routes') {
       // A landmass: a lumpy blob.
       const cx = w / 2;
-      const cy = (44 + h - 22) / 2 + 8;
+      const cy = (L.top + h - 22) / 2 + 8;
       const rx = w * 0.47;
-      const ry = (h - 66) * 0.5;
+      const ry = (h - 22 - L.top) * 0.5;
       ctx.beginPath();
       for (let i = 0; i <= 72; i++) {
         const a = (i / 72) * Math.PI * 2;
@@ -481,9 +652,9 @@ export class ScaleOverview {
       ctx.lineWidth = 1;
       ctx.stroke();
     } else if (L.style === 'globe') {
-      const R = Math.min(w * 0.3, (h - 66) * 0.46);
+      const R = Math.min(w * 0.3, (h - 22 - L.top) * 0.46);
       const cx = w / 2;
-      const cy = (44 + h - 22) / 2 + 6;
+      const cy = (L.top + h - 22) / 2 + 6;
       const g = ctx.createRadialGradient(cx - R * 0.3, cy - R * 0.3, R * 0.1, cx, cy, R);
       g.addColorStop(0, 'rgba(40,80,120,0.55)');
       g.addColorStop(1, 'rgba(10,20,34,0.75)');
@@ -516,6 +687,19 @@ export class ScaleOverview {
       ctx.stroke();
       ctx.lineWidth = 1;
     }
+  }
+
+  /** Where this view's traffic climbs north: its planes, or its landing stations. */
+  private northAnchors(L: Layout): [number, number][] {
+    if (L.style === 'columns') return L.planes.map((p) => [p.ax, p.box.y] as [number, number]);
+    if (L.style === 'hub') return L.planes.length ? [[L.planes[0].ax, L.planes[0].ay]] : [];
+    // Continents: the regions nearest the coast at the top land the cables.
+    return L.children
+      .filter((c) => c.gpus > 0)
+      .sort((a, b) => a.ay - b.ay)
+      .slice(0, 3)
+      .sort((a, b) => a.ax - b.ax)
+      .map((c) => [c.ax, c.ay - 6] as [number, number]);
   }
 
   private drawLinks(ctx: CanvasRenderingContext2D, L: Layout, layer: LayerLoad | null, time: number, hover: ScaleHit | null): void {
@@ -777,6 +961,7 @@ export class ScaleOverview {
     const c = this.crumbHit(x, y);
     if (c !== null) return { type: 'crumb', depth: c };
     if (this.insetHit(x, y)) return { type: 'inset' };
+    if (this.northBox && inBox(this.northBox, x, y)) return { type: 'north' };
     const L = this.layout;
     if (!L) return null;
     for (let i = L.children.length - 1; i >= 0; i--) {
@@ -833,6 +1018,11 @@ export class ScaleOverview {
         return ['Go back up', 'Click to return to this level.'];
       case 'inset':
         return ['Overview', 'The whole cluster: click to go back to the top.'];
+      case 'north': {
+        const n = this.north;
+        if (!n) return null;
+        return northRows(n, speed, info.nodeGpus);
+      }
       case 'child': {
         const c = L.children[hit.i];
         if (c.gpus <= 0)
@@ -891,6 +1081,21 @@ function bottleneckElsewhere(d: Derived, viewLevel: number): string | null {
   if (!hot) return null;
   if (L <= 1) return `leaf uplinks ${pct(hot.u)}, inside every pod`;
   return `${UPPER_LAYERS[L - 2].child} uplinks ${pct(hot.u)}`;
+}
+
+/** Tooltip for a northbound band. */
+export function northRows(n: North, speed: string, gpus: number): Rows {
+  const rows: Rows = [
+    `Northbound: this ${n.child}'s uplinks`,
+    ['To', n.others ? `${n.others} other ${plural(n.child, n.others)} with GPUs` : `no other ${plural(n.child)} yet`],
+    ['Via', n.planes ? `${n.planes} ${plural(lowerFirst(n.module), n.planes)} · ${fmtCount(n.perPlane)} × ${speed} to each` : 'nothing: no planes bought'],
+    ['GPUs here', fmtCount(gpus)],
+  ];
+  if (n.planes && n.others) {
+    rows.push(['Climbs', `${pct(n.cross)} of its traffic`], ['Load', n.dark >= 0 ? `${pct(n.u)} · plane ${n.dark + 1} dark` : pct(n.u)]);
+    rows.push(`Only traffic for GPUs in other ${plural(n.child)} climbs; the rest turns around below. Click to go up a level.`);
+  } else rows.push(`Nothing to send north yet: all traffic stays inside. Click to go up a level.`);
+  return rows;
 }
 
 function planeBlurb(level: number): string {

@@ -18,7 +18,8 @@ import { h, setupCanvas } from './dom';
 import { fmt, pct } from './format';
 import { linkLabel, tierLabel } from '../core';
 import { THEMES, type Theme } from './themes';
-import { ScaleOverview, viewInfo, type ScaleHit } from './scaleView';
+import { drawNorthBand, northOf, northRows, NORTH_H, pill, ScaleOverview, viewInfo, type North, type ScaleHit } from './scaleView';
+import { gpuRows, paintTile, RackView, roles, SCALE_UP, scaleUpSize, scaleUpSwitches, type Pulse, type RackHit, type RackLoads, type Role } from './rackView';
 
 interface Box {
   x: number;
@@ -63,8 +64,6 @@ interface SLink {
   elephant: boolean;
 }
 
-type Role = 'train' | 'serve' | 'prefill' | 'idle';
-
 interface STile {
   box: Box;
   sw: number;
@@ -82,11 +81,28 @@ interface FrontPath {
   sw: number;
 }
 
+/** A scale-up domain (rack) drawn around its GPU cells. */
+interface SRack {
+  /** Rack index within the pod / cluster. */
+  idx: number;
+  /** One box per leaf it sits under. */
+  parts: Box[];
+  /** Bus joining the parts when the rack spans leaves: x0, x1, y. */
+  bus: [number, number, number] | null;
+  train: boolean;
+  serve: boolean;
+}
+
 interface Scene {
   key: string;
   nodes: SNode[];
   links: SLink[];
   tiles: STile[];
+  racks: SRack[];
+  /** GPUs per rack (0: not drawn). */
+  rackSize: number;
+  /** Room left at the top for the northbound band. */
+  north: boolean;
   /** Indices of uplinks to switches with GPUs. */
   lit: number[];
   front: { bus: Box; lb: number; users: number; paths: FrontPath[] } | null;
@@ -117,7 +133,13 @@ interface Spark {
   life: number;
 }
 
-type Hit = { type: 'node'; i: number } | { type: 'link'; i: number } | { type: 'tile'; i: number } | { type: 'bus' };
+type Hit =
+  | { type: 'node'; i: number }
+  | { type: 'link'; i: number }
+  | { type: 'tile'; i: number }
+  | { type: 'bus' }
+  | { type: 'rack'; i: number }
+  | { type: 'north' };
 
 const COLORS = {
   idle: [40, 58, 72],
@@ -182,6 +204,18 @@ export class FabricView {
   private podView = false;
   /** The whole cluster while podView draws one pod of it. */
   private real: { s: GameState; d: Derived } | null = null;
+  /** The pod's uplinks to the super-spines, while podView. */
+  private podNorth: North | null = null;
+  private northBox: Box | null = null;
+  /** Open rack (scale-up domain) in the leaf-spine / pod view, or null. */
+  private rack: number | null = null;
+  private rackView = new RackView();
+  private rackHit: RackHit | null = null;
+  /** Training step state this frame, for painting GPUs. */
+  private frame: Pulse = { running: false, computing: false, fillT: 1, flash: 0, util: 1, time: 0, burst: 1 };
+  /** Scale-up dot phases (training racks follow the step, serving ones run steadily). */
+  private upTrain = 0;
+  private upServe = 0;
 
   setTheme(t: Theme): void {
     this.theme = t;
@@ -202,6 +236,18 @@ export class FabricView {
     canvas.addEventListener('pointerdown', (e) => {
       this.mouse = pos(e);
       this.hovered = true;
+      if (this.rack !== null) {
+        // Inside a rack: breadcrumbs, the inset and the north band lead back out.
+        const crumb = this.overview.crumbHit(this.mouse.x, this.mouse.y);
+        if (crumb !== null) return this.navigate(this.nav.slice(0, crumb));
+        if (this.overview.insetHit(this.mouse.x, this.mouse.y)) return this.navigate([]);
+        const hit = this.rackView.hitTest(this.mouse.x, this.mouse.y);
+        if (hit?.type === 'north') return this.navigate(this.nav);
+        this.rackHit = hit;
+        this.pinned = !!hit;
+        this.lastTip = 0;
+        return;
+      }
       if (this.navStage >= 3) {
         // Breadcrumbs and the overview inset navigate; a group drills in.
         const crumb = this.overview.crumbHit(this.mouse.x, this.mouse.y);
@@ -210,14 +256,21 @@ export class FabricView {
         if (!this.podView) {
           const hit = this.overview.hitTest(this.mouse.x, this.mouse.y);
           if (hit?.type === 'child') return this.navigate([...this.nav, hit.i]);
+          if (hit?.type === 'north') return this.navigate(this.nav.slice(0, -1));
           this.scaleHit = hit;
           this.pinned = !!hit;
           this.lastTip = 0;
           return;
         }
       }
-      // Click pins the inspector on a target; clicking empty space unpins.
-      this.hit = this.hitTest(this.mouse.x, this.mouse.y);
+      // A rack (or a GPU in one) opens; the north band goes up a level.
+      // Anything else pins the inspector; clicking empty space unpins.
+      const hit = this.hitTest(this.mouse.x, this.mouse.y);
+      const sc = this.scene;
+      if (hit?.type === 'north') return this.navigate(this.nav.slice(0, -1));
+      if (sc && sc.rackSize && hit?.type === 'tile') return this.openRack(Math.floor(sc.tiles[hit.i].gpu / sc.rackSize));
+      if (sc && hit?.type === 'rack') return this.openRack(sc.racks[hit.i].idx);
+      this.hit = hit;
       this.pinned = !!this.hit;
       this.lastTip = 0;
     });
@@ -226,17 +279,28 @@ export class FabricView {
         this.mouse = null;
         this.hit = null;
         this.scaleHit = null;
+        this.rackHit = null;
       }
     });
   }
 
   private navigate(path: number[]): void {
     this.nav = path;
+    this.rack = null;
     this.pinned = false;
     this.hit = null;
     this.scaleHit = null;
+    this.rackHit = null;
     this.lastTip = 0;
     this.particles = [];
+  }
+
+  private openRack(r: number): void {
+    this.rack = r;
+    this.pinned = false;
+    this.hit = null;
+    this.rackHit = null;
+    this.lastTip = 0;
   }
 
   flashRehash(): void {
@@ -281,18 +345,19 @@ export class FabricView {
       // One pod: draw it as the leaf-spine fabric it is.
       this.podView = true;
       this.real = { s, d };
+      this.podNorth = northOf(s, d, this.nav);
       const share = d.gpus > 0 ? d.nServe / d.gpus : 0;
       const g = v.info.nodeGpus;
       s = { ...s, fabric: { ...s.fabric, stage: 2, ports: v.info.nodePorts } };
       d = { ...d, gpus: g, nServe: g * share, litSwitches: Math.ceil(g / K.fabric[2].portsPerSwitch) };
+    } else this.podNorth = null;
+    this.stepPhase(s, d, dt);
+    if (this.rack !== null && s.fabric.stage === 2) {
+      const size = scaleUpSize(level(s, 'accel'));
+      if (this.rack < Math.ceil(d.gpus / size)) return this.renderRack(ctx, s, d, w, h, dt, size);
+      this.rack = null;
     }
     const sc = this.ensureScene(s, d, w, h);
-    const sched = level(s, 'scheduler') > 0;
-    if (sched) this.phase = (this.phase + dt * 0.55) % 1;
-    else if (this.manual > 0) {
-      this.phase = Math.min(1, this.phase + dt * 1.6);
-      this.manual = Math.max(0, this.manual - dt * 1.6);
-    }
     this.updateTargets(s, d, sc);
     if (s.fabric.hashSeed !== this.lastHashSeed) {
       if (this.lastHashSeed !== -1) this.rehashFlash = 1;
@@ -303,16 +368,112 @@ export class FabricView {
 
     ctx.clearRect(0, 0, w, h);
     this.drawFrontStrip(ctx, sc, d);
+    this.northBox = null;
+    if (this.podNorth && sc.north) {
+      const anchors = sc.nodes.filter((n) => n.kind === 'spine').map((n) => [n.box.x + n.box.w / 2, n.box.y] as [number, number]);
+      this.northBox = drawNorthBand(ctx, this.podNorth, anchors, w, this.time, this.theme, this.hit?.type === 'north');
+    }
     this.drawNodes(ctx, s, d, sc);
     this.drawLinks(ctx, sc, d, dt);
     this.drawParticles(ctx, s, d, sc, dt);
     this.drawFront(ctx, s, d, sc, dt);
     this.drawTiles(ctx, s, d, sc);
+    this.drawRacks(ctx, sc);
     this.drawElephant(ctx, s, sc, dt);
     this.drawSparks(ctx, dt);
     this.drawHighlight(ctx, sc);
     this.drawOverlay(ctx, s, d, sc, w, h);
     this.updateTip(s, d, sc);
+  }
+
+  /** Advance the training step and work out how GPUs should look this frame. */
+  private stepPhase(s: GameState, d: Derived, dt: number): void {
+    const sched = level(s, 'scheduler') > 0;
+    if (sched) this.phase = (this.phase + dt * 0.55) % 1;
+    else if (this.manual > 0) {
+      this.phase = Math.min(1, this.phase + dt * 1.6);
+      this.manual = Math.max(0, this.manual - dt * 1.6);
+    }
+    const running = sched || this.manual > 0;
+    const util = Math.max(0.05, Math.min(1, d.util));
+    const computing = this.phase < util;
+    // Without gradient bucketing the all-reduce waits for the backward pass:
+    // gradients go out in a burst at the end of each step. With it, they overlap.
+    const window = Math.max(0.2, 1 - Math.min(1, d.util));
+    const burst = !sched ? 1 : level(s, 'comm') > 0 ? 1 : this.phase > 1 - window ? 1 / window : 0;
+    this.frame = {
+      running,
+      computing,
+      fillT: computing ? this.phase / util : 1,
+      flash: running && sched && this.phase < 0.06 ? 1 - this.phase / 0.06 : 0,
+      util: Math.max(0.05, Math.min(1, d.util)),
+      time: this.time,
+      burst,
+    };
+    this.upTrain += dt * (running ? (computing ? 0.5 : 0.04) : 0.02);
+    this.upServe += dt * 0.3;
+  }
+
+  /** Loads a rack is drawn with: the same formulas as the leaf-spine links. */
+  private rackLoads(s: GameState, d: Derived): RackLoads {
+    const sched = level(s, 'scheduler') > 0;
+    const activity = sched ? 1 : Math.max(this.clickPulse, this.manual);
+    const throttle = d.u > 0 ? d.uRun / d.u : 1;
+    const kvPort = d.kvOnFabric && d.nServe > 0 ? (d.fabricLoadPerGpu - (1 - s.servingShare) * d.gpuRate) / Math.max(1e-9, s.servingShare) : 0;
+    const leaf = d.layers.find((l) => l.level === 1);
+    const above = this.podView ? (d.layers.find((l) => l.level === 2)?.modules ?? 0) : 0;
+    return {
+      train: d.nTrain > 0 ? (d.gpuRate / d.linkCap) * throttle * activity : 0,
+      serve: kvPort / d.linkCap,
+      leafUp: (leaf?.u ?? 0) * activity,
+      spines: s.fabric.modules,
+      uplinksPerLeaf: d.uplinksPerSwitch,
+      above,
+    };
+  }
+
+  /** One rack, opened from the leaf-spine or pod view. */
+  private renderRack(ctx: CanvasRenderingContext2D, s: GameState, d: Derived, w: number, h: number, dt: number, size: number): void {
+    const rack = this.rack!;
+    const first = rack * size;
+    const info = {
+      rack,
+      size,
+      first,
+      gpus: Math.max(0, Math.min(size, d.gpus - first)),
+      podGpus: d.gpus,
+      share: d.gpus > 0 ? d.nServe / d.gpus : 0,
+      idleFrac: d.nServe > 0 ? d.servingIdle : 0,
+      disagg: d.disagg,
+    };
+    ctx.clearRect(0, 0, w, h);
+    if (this.mouse && !this.pinned) this.rackHit = this.rackView.hitTest(this.mouse.x, this.mouse.y);
+    this.rackView.render(ctx, s, d, info, this.rackLoads(s, d), this.frame, w, h, dt, this.theme, this.rackHit, this.podView ? 100 : 0);
+    // Header: the way back out, then what is in the rack.
+    const real = this.podView ? this.real! : { s, d };
+    const right = this.overview.drawCrumbs(ctx, real.s, this.nav, 12, 16, this.theme, `Rack ${rack + 1}`);
+    ctx.fillStyle = '#56636f';
+    ctx.font = `10px ${MONO}`;
+    ctx.textAlign = 'left';
+    ctx.fillText(`  · ${size}-GPU scale-up domain`, right, 16);
+    ctx.fillText(this.rackView.note(d, info), 12, 30);
+    this.overview.drawInset(ctx, real.s, real.d, this.podView ? this.nav : [], w, h - 12, this.theme);
+    if (this.mouse && !this.pinned) this.rackHit = this.rackView.hitTest(this.mouse.x, this.mouse.y);
+    const hit = this.rackHit;
+    if (!hit || !this.mouse) {
+      this.tip.classList.add('hidden');
+      return;
+    }
+    if (this.time - this.lastTip > 0.15) {
+      this.lastTip = this.time;
+      const rows = this.rackView.describe(s, d, hit);
+      if (!rows) {
+        this.tip.classList.add('hidden');
+        return;
+      }
+      this.fillTip(rows);
+    }
+    this.placeTip();
   }
 
   private updateScaleTip(s: GameState, d: Derived): void {
@@ -359,7 +520,9 @@ export class FabricView {
   private ensureScene(s: GameState, d: Derived, w: number, h: number): Scene {
     const nServe = Math.round(d.nServe);
     const idle = Math.round(d.nServe * d.servingIdle);
-    const key = [s.fabric.stage, s.fabric.ports, s.fabric.modules, d.gpus, nServe, idle, d.disagg, d.kvOnFabric, d.servingUnlocked, w, h, this.nav.join('.')].join('|');
+    const rackSize = s.fabric.stage === 2 ? scaleUpSize(level(s, 'accel')) : 0;
+    const north = !!this.podNorth;
+    const key = [s.fabric.stage, s.fabric.ports, s.fabric.modules, d.gpus, nServe, idle, d.disagg, d.kvOnFabric, d.servingUnlocked, w, h, this.nav.join('.'), rackSize, north].join('|');
     if (this.scene?.key === key) return this.scene;
     const old = this.scene;
     // Inside one pod of a big cluster the frontend network isn't drawn.
@@ -369,7 +532,7 @@ export class FabricView {
         ? sceneTor(s, d, w, h, front)
         : s.fabric.stage === 1
           ? sceneChassis(s, d, w, h, front)
-          : sceneLeafSpine(s, d, w, h, front);
+          : sceneLeafSpine(s, d, w, h, front, north, rackSize);
     sc.key = key;
     if (old && old.links.length === sc.links.length) {
       sc.links.forEach((l, i) => (l.shown = old.links[i].shown));
@@ -769,71 +932,62 @@ export class FabricView {
   }
 
   private drawTiles(ctx: CanvasRenderingContext2D, s: GameState, d: Derived, sc: Scene): void {
-    const sched = level(s, 'scheduler') > 0;
-    const running = sched || this.manual > 0;
-    const util = Math.max(0.05, Math.min(1, d.util));
-    const computing = this.phase < util;
-    const fillT = computing ? this.phase / util : 1;
-    const flash = running && sched && this.phase < 0.06 ? 1 - this.phase / 0.06 : 0;
-    for (const t of sc.tiles) {
-      const b = t.box;
-      const big = b.w >= 18;
-      const r = big ? 4 : 1;
-      ctx.fillStyle = this.theme.panel2;
-      roundRect(ctx, b.x, b.y, b.w, b.h, r);
-      ctx.fill();
-      if (t.role === 'train') {
-        if (!running) {
-          ctx.fillStyle = 'rgba(57,217,138,0.22)';
-          ctx.fillRect(b.x, b.y, b.w, b.h);
-        } else if (computing) {
-          // Forward and backward pass: compute fills the tile.
-          ctx.fillStyle = 'rgba(57,217,138,0.85)';
-          ctx.fillRect(b.x, b.y + b.h * (1 - fillT), b.w, b.h * fillT);
-        } else {
-          // Compute done, waiting for the all-reduce to finish: network-bound.
-          const p = 0.55 + 0.35 * Math.sin(this.time * 10);
-          ctx.fillStyle = d.util < 0.6 ? `rgba(255,93,93,${p})` : `rgba(255,200,87,${p})`;
-          ctx.fillRect(b.x, b.y, b.w, b.h);
-        }
-        if (flash > 0) {
-          ctx.fillStyle = `rgba(220,255,240,${0.6 * flash})`;
-          ctx.fillRect(b.x, b.y, b.w, b.h);
-        }
-      } else if (t.role === 'idle') {
-        ctx.strokeStyle = 'rgba(139,124,255,0.45)';
-        ctx.lineWidth = 1;
-        roundRect(ctx, b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1, r);
+    for (const t of sc.tiles) paintTile(ctx, t.box, t.role, t.slot, this.frame, this.theme);
+    void s;
+    void d;
+  }
+
+  /** Scale-up domains around their GPUs: blue outlines, buses across leaves, traffic dots. */
+  private drawRacks(ctx: CanvasRenderingContext2D, sc: Scene): void {
+    if (!sc.rackSize) return;
+    const hit = this.hit;
+    const hotRack = hit?.type === 'rack' ? sc.racks[hit.i]?.idx : hit?.type === 'tile' ? Math.floor(sc.tiles[hit.i].gpu / sc.rackSize) : -1;
+    const p = this.frame;
+    let bottom = 0;
+    for (const r of sc.racks) {
+      const hot = r.idx === hotRack;
+      const active = r.train ? (p.running ? (p.computing ? 1 : 0.15) : 0.1) : r.serve ? 0.7 : 0;
+      ctx.strokeStyle = hot ? 'rgba(160,205,255,0.95)' : `rgba(77,163,255,${0.3 + 0.35 * active})`;
+      ctx.lineWidth = hot ? 1.6 : 1;
+      for (const b of r.parts) {
+        roundRect(ctx, b.x - 1.5, b.y - 1.5, b.w + 2, b.h + 2, 2);
         ctx.stroke();
-      } else {
-        const busy = 0.65 + 0.25 * Math.sin(this.time * 7 + t.slot);
-        ctx.fillStyle = t.role === 'prefill' ? `rgba(232,160,255,${busy})` : `rgba(139,124,255,${busy})`;
-        roundRect(ctx, b.x, b.y, b.w, b.h, r);
-        ctx.fill();
+        bottom = Math.max(bottom, b.y + b.h);
       }
-      if (big) {
-        ctx.strokeStyle = t.role === 'train' ? this.theme.line2 : SERVE;
-        ctx.lineWidth = 1;
-        roundRect(ctx, b.x, b.y, b.w, b.h, r);
+      if (r.bus) {
+        const [x0, x1, y] = r.bus;
+        ctx.beginPath();
+        for (const b of r.parts) {
+          ctx.moveTo(b.x + b.w / 2, b.y + b.h + 0.5);
+          ctx.lineTo(b.x + b.w / 2, y);
+        }
+        ctx.moveTo(x0, y);
+        ctx.lineTo(x1, y);
+        ctx.lineWidth = hot ? 2.2 : 1.6;
         ctx.stroke();
-        ctx.fillStyle = t.role === 'train' ? (running && !computing ? '#1a0f00' : '#0a0e13') : '#efeaff';
-        ctx.font = `8px ${MONO}`;
-        ctx.textAlign = 'center';
-        const label =
-          t.role === 'train'
-            ? running
-              ? computing
-                ? 'GPU'
-                : 'WAIT'
-              : 'GPU'
-            : t.role === 'idle'
-              ? 'idle'
-              : t.role === 'prefill'
-                ? 'PRE'
-                : 'SERVE';
-        ctx.fillText(label, b.x + b.w / 2, b.y + b.h / 2 + 3);
+        bottom = Math.max(bottom, y);
+      }
+      if (active <= 0) continue;
+      // Traffic: a dot running round each part, and along the bus.
+      const ph = (r.train ? this.upTrain : this.upServe) + hash01(r.idx, 7);
+      ctx.fillStyle = '#9ccfff';
+      for (const b of r.parts) {
+        if (b.w < 6) continue;
+        const [x, y] = perimeter(b, ph % 1);
+        ctx.fillRect(x - 1, y - 1, 2, 2);
+      }
+      if (r.bus) {
+        const [x0, x1, y] = r.bus;
+        const f = (ph * 0.6) % 2;
+        const x = x0 + (x1 - x0) * (f < 1 ? f : 2 - f);
+        ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
       }
     }
+    // What the two networks are.
+    const spine = sc.nodes.find((n) => n.kind === 'spine');
+    const leaf = sc.nodes.find((n) => n.kind === 'leaf');
+    if (spine && leaf) pill(ctx, '▲▼ SCALE-OUT · every leaf to every spine', 14, (spine.box.y + spine.box.h + leaf.box.y) / 2 + 3, '#9fb0bf');
+    if (sc.racks.length) pill(ctx, `■ SCALE-UP · ${sc.rackSize}-GPU racks · click one to open it`, 14, bottom + 15, SCALE_UP);
   }
 
   private drawElephant(ctx: CanvasRenderingContext2D, s: GameState, sc: Scene, dt: number): void {
@@ -900,7 +1054,13 @@ export class FabricView {
     ctx.globalAlpha = 1;
     ctx.lineWidth = 1.5;
     const box =
-      hit.type === 'node' ? sc.nodes[hit.i].box : hit.type === 'tile' ? sc.tiles[hit.i].box : hit.type === 'bus' ? sc.front?.bus : null;
+      hit.type === 'node'
+        ? sc.nodes[hit.i].box
+        : hit.type === 'tile'
+          ? sc.tiles[hit.i].box
+          : hit.type === 'bus'
+            ? sc.front?.bus
+            : null;
     if (box) {
       roundRect(ctx, box.x - 2, box.y - 2, box.w + 4, box.h + 4, 5);
       ctx.stroke();
@@ -965,6 +1125,7 @@ export class FabricView {
     ctx.fillText('link load 0→100%+', lx + 76, ly);
     let x = 12;
     const dot = (c: string, label: string, ring = false) => {
+      if (x + 14 + ctx.measureText(label).width > lx - 8) return;
       ctx.fillStyle = c;
       ctx.beginPath();
       ctx.arc(x + 3, ly - 2, 2.5, 0, Math.PI * 2);
@@ -984,6 +1145,7 @@ export class FabricView {
     if (d.kvOnFabric) dot(KV, 'KV cache');
     if (level(s, 'ecn') > 0) dot('#39d98a', 'ECN-marked', true);
     if (d.servingUnlocked) dot(REQ, 'requests');
+    if (sc.rackSize) dot(SCALE_UP, 'scale-up');
   }
 
   // ---------------------------------------------------------------- inspector
@@ -993,6 +1155,12 @@ export class FabricView {
     if (!sc) return null;
     const inBox = (b: Box, pad = 2) => x >= b.x - pad && x <= b.x + b.w + pad && y >= b.y - pad && y <= b.y + b.h + pad;
     for (let i = sc.tiles.length - 1; i >= 0; i--) if (inBox(sc.tiles[i].box, 1)) return { type: 'tile', i };
+    for (let i = 0; i < sc.racks.length; i++) {
+      const r = sc.racks[i];
+      if (r.parts.some((b) => inBox(b, 3))) return { type: 'rack', i };
+      if (r.bus && Math.abs(y - r.bus[2]) < 4 && x >= r.bus[0] - 2 && x <= r.bus[1] + 2) return { type: 'rack', i };
+    }
+    if (this.northBox && inBox(this.northBox, 0)) return { type: 'north' };
     for (let i = sc.nodes.length - 1; i >= 0; i--) {
       const nd = sc.nodes[i];
       if (nd.kind === 'chassis') continue;
@@ -1037,6 +1205,21 @@ export class FabricView {
     const swName = s.fabric.stage === 1 ? 'Line card' : 'Leaf';
     const modName = s.fabric.stage === 1 ? 'fabric module' : 'spine';
     const perLink = K.fabric[Math.min(2, s.fabric.stage)].linksPerSwitch;
+    if (hit.type === 'north') return this.podNorth ? northRows(this.podNorth, speed, d.gpus) : null;
+    if (hit.type === 'rack') {
+      const r = sc.racks[hit.i];
+      if (!r) return null;
+      const size = sc.rackSize;
+      const g = Math.max(0, Math.min(size, d.gpus - r.idx * size));
+      const leaves = Math.ceil((r.idx * size + g) / K.fabric[2].portsPerSwitch) - Math.floor((r.idx * size) / K.fabric[2].portsPerSwitch);
+      return [
+        `Rack ${r.idx + 1}`,
+        ['Scale-up domain', `${fmt(g, 4)} of ${size} GPUs`],
+        ['Scale-up', `${scaleUpSwitches(size)} switches, every GPU on each`],
+        ['Scale-out', `${fmt(g, 4)} × ${speed} NICs to ${leaves} ${leaves === 1 ? 'leaf' : 'leaves'}`],
+        'Tensor-parallel traffic stays inside the rack (blue); only gradients cross the leaves. Domains grow with the accelerator. Click to open it.',
+      ];
+    }
     if (hit.type === 'bus') {
       return [
         'Frontend network',
@@ -1128,7 +1311,7 @@ export class FabricView {
             'GPU ports (serving)',
             ['Speed', speed],
             ['Load', pct(l.shown)],
-            d.disagg ? 'Disaggregated serving: KV cache moves from prefill to decode GPUs over these ports.' : 'Serving GPUs barely use the backend: a model replica talks over NVLink inside its server.',
+            d.disagg ? 'Disaggregated serving: KV cache moves from prefill to decode GPUs over these ports.' : 'Serving GPUs barely use the backend: a model replica talks over the scale-up fabric inside its rack.',
           ];
         return [
           'GPU ports (training)',
@@ -1157,36 +1340,16 @@ export class FabricView {
     const t = sc.tiles[hit.i];
     const where = s.fabric.stage === 0 ? `port ${t.slot + 1}` : `${s.fabric.stage === 1 ? 'line card' : 'leaf'} ${sc.nodes[t.sw].idx + 1}, port ${t.slot + 1}`;
     const title = t.count > 1 ? `GPUs ${t.gpu + 1}–${t.gpu + t.count}` : `GPU ${t.gpu + 1}`;
-    if (t.role === 'train') {
-      const running = level(s, 'scheduler') > 0;
-      return [
-        `${title} · training`,
-        ['Where', where],
-        ['Compute', `${fmt(d.gpuRate)} tok/s peak`],
-        ['Busy', running ? pct(d.util) : 'only when you click'],
-        ['Waiting on network', running ? pct(1 - d.util) : '—'],
-        d.util < 0.95 ? 'Finished its backward pass and waits for the all-reduce: the network is the bottleneck.' : 'Network keeps up: compute-bound.',
-      ];
-    }
-    if (t.role === 'idle')
-      return [`${title} · serving, idle`, ['Where', where], 'No requests to serve: demand is below capacity. These GPUs could be training.'];
-    return [
-      `${title} · ${t.role === 'prefill' ? 'serving (prefill)' : 'serving (decode)'}`,
-      ['Where', where],
-      ['Decode batch', `${Math.round(d.batch)} sequences (KV cache in HBM)`],
-      ['Compute used', pct(d.servingEff)],
-      ['Output', `${fmt(d.servePerGpu)} tok/s`],
-      t.role === 'prefill'
-        ? 'Prefill reads the whole prompt at once (compute-bound), then ships the KV cache to a decode GPU over the backend fabric.'
-        : 'Decode is memory-bound: each step reads the weights and every sequence\'s KV cache. Bigger batches amortize it.',
-    ];
+    const rows = gpuRows(s, d, t.role, title, where, sc.rackSize ? [['Rack', `${Math.floor(t.gpu / sc.rackSize) + 1} (${sc.rackSize}-GPU scale-up domain)`]] : []);
+    if (sc.rackSize) rows.push('Click to open its rack.');
+    return rows;
   }
 }
 
 // -------------------------------------------------------------------- scenes
 
 function emptyScene(): Scene {
-  return { key: '', nodes: [], links: [], tiles: [], lit: [], front: null, note: '', group: 1 };
+  return { key: '', nodes: [], links: [], tiles: [], racks: [], rackSize: 0, north: false, lit: [], front: null, note: '', group: 1 };
 }
 
 function node(kind: NodeKind, box: Box, label: string, idx: number, extra: Partial<SNode> = {}): SNode {
@@ -1195,19 +1358,6 @@ function node(kind: NodeKind, box: Box, label: string, idx: number, extra: Parti
 
 function link(kind: SLink['kind'], ax: number, ay: number, bx: number, by: number, sw: number, other: number, lit: boolean, serving = false): SLink {
   return { kind, ax, ay, bx, by, sw, other, lit, serving, shown: 0, target: 0, spawn: Math.random(), weight: 1, elephant: false };
-}
-
-/** Roles for the GPUs on one switch: training first, then serving (prefill, decode), idle last. */
-function roles(n: number, nServe: number, idle: number, disagg: boolean): Role[] {
-  const out: Role[] = [];
-  const nPre = disagg ? Math.ceil((nServe - idle) / 3) : 0;
-  for (let i = 0; i < n; i++) {
-    const k = i - (n - nServe); // index among serving GPUs
-    if (k < 0) out.push('train');
-    else if (k >= nServe - idle) out.push('idle');
-    else out.push(k < nPre ? 'prefill' : 'serve');
-  }
-  return out;
 }
 
 function frontArea(sc: Scene, w: number, h: number): Box {
@@ -1340,8 +1490,10 @@ function sceneChassis(s: GameState, d: Derived, w: number, h: number, front: boo
   return sc;
 }
 
-function sceneLeafSpine(s: GameState, d: Derived, w: number, h: number, front: boolean): Scene {
+function sceneLeafSpine(s: GameState, d: Derived, w: number, h: number, front: boolean, north = false, rackSize = 0): Scene {
   const sc = emptyScene();
+  sc.north = north;
+  sc.rackSize = rackSize;
   const per = K.fabric[2].portsPerSwitch;
   const realLeaves = Math.max(1, Math.ceil(s.fabric.ports / per));
   const realSpines = Math.max(1, s.fabric.modules);
@@ -1350,7 +1502,7 @@ function sceneLeafSpine(s: GameState, d: Derived, w: number, h: number, front: b
   const nLeaves = Math.ceil(realLeaves / group);
   const nSpines = Math.min(realSpines, Math.max(2, Math.floor((w - 40) / 28)));
   const bottom = front ? h - 46 : h - 8;
-  const spineY = 44;
+  const spineY = north ? 44 + NORTH_H : 44;
   const leafH = 26;
   const leafY = Math.min(bottom - 96, spineY + (bottom - spineY) * 0.5);
   if (front) frontArea(sc, w, h);
@@ -1388,13 +1540,17 @@ function sceneLeafSpine(s: GameState, d: Derived, w: number, h: number, front: b
     }
   }
   // GPUs under each drawn leaf: a 4×8 grid; each cell stands for `group` GPUs.
+  // Racks that fill whole rows are set a little apart.
   const gy = leafY + leafH + 14;
-  const avail = (front ? h - 50 : h - 6) - gy;
+  const cols = 4;
+  const GAP = 3;
+  const gapped = rackSize > 0 && rackSize % (cols * group) === 0;
+  const gaps = gapped ? Math.max(0, Math.ceil((per * group) / rackSize) - 1) : 0;
+  const avail = (front ? h - 50 : h - 6) - gy - (rackSize ? 22 : 0) - gaps * GAP;
   const idleFrac = d.nServe > 0 ? d.servingIdle : 0;
   for (const li of leaves) {
     const lf = sc.nodes[li];
     if (!lf.lit) continue;
-    const cols = 4;
     const cell = Math.max(2.5, Math.min(8, lf.box.w / cols, avail / 8));
     const cells = Math.ceil(lf.gpus / group);
     const servingCells = Math.round(cells * share);
@@ -1404,27 +1560,76 @@ function sceneLeafSpine(s: GameState, d: Derived, w: number, h: number, front: b
     const x0 = lf.box.x + (lf.box.w - cols * cell) / 2;
     sc.links.push(link('port', lf.box.x + lf.box.w / 2, lf.box.y + lf.box.h, lf.box.x + lf.box.w / 2, gy - 2, li, -1, hasTrain));
     if (hasServe && d.disagg) sc.links.push(link('port', lf.box.x + lf.box.w / 2 + 4, lf.box.y + lf.box.h, lf.box.x + lf.box.w / 2 + 4, gy - 2, li, -1, true, true));
+    const first = lf.idx * per;
+    let yEnd = gy;
     for (let k = 0; k < cells; k++) {
+      const gpu = first + k * group;
+      const ch = gapped ? Math.floor(gpu / rackSize) - Math.floor(first / rackSize) : 0;
+      const y = gy + Math.floor(k / cols) * cell + ch * GAP;
+      yEnd = y + cell;
       sc.tiles.push({
-        box: { x: x0 + (k % cols) * cell, y: gy + Math.floor(k / cols) * cell, w: cell - 1, h: cell - 1 },
+        box: { x: x0 + (k % cols) * cell, y, w: cell - 1, h: cell - 1 },
         sw: li,
-        gpu: lf.idx * per + k * group,
+        gpu,
         count: group,
         slot: k * group,
         role: rl[k],
       });
     }
-    if (front && hasServe) addFrontPath(sc, x0 + cols * cell - cell / 2, gy + Math.ceil(cells / cols) * cell, li);
+    if (front && hasServe) addFrontPath(sc, x0 + cols * cell - cell / 2, yEnd, li);
+  }
+  if (rackSize > 0) {
+    // Scale-up domains: one box per leaf a rack sits under, a bus when it spans several.
+    const byRack = new Map<number, { parts: Map<number, Box>; train: boolean; serve: boolean }>();
+    for (const t of sc.tiles) {
+      const r = Math.floor(t.gpu / rackSize);
+      let e = byRack.get(r);
+      if (!e) byRack.set(r, (e = { parts: new Map(), train: false, serve: false }));
+      const b = e.parts.get(t.sw);
+      if (!b) e.parts.set(t.sw, { ...t.box });
+      else {
+        const x1 = Math.max(b.x + b.w, t.box.x + t.box.w);
+        const y1 = Math.max(b.y + b.h, t.box.y + t.box.h);
+        b.x = Math.min(b.x, t.box.x);
+        b.y = Math.min(b.y, t.box.y);
+        b.w = x1 - b.x;
+        b.h = y1 - b.y;
+      }
+      if (t.role === 'train') e.train = true;
+      else if (t.role !== 'idle') e.serve = true;
+    }
+    for (const [idx, e] of byRack) {
+      const parts = [...e.parts.values()];
+      const a = parts[0];
+      const z = parts[parts.length - 1];
+      const bus: [number, number, number] | null =
+        parts.length > 1 ? [a.x + a.w / 2, z.x + z.w / 2, Math.max(...parts.map((b) => b.y + b.h)) + 5] : null;
+      sc.racks.push({ idx, parts, bus, train: e.train, serve: e.serve });
+    }
   }
   sc.group = group;
   sc.note =
     `${d.gpus}/${s.fabric.ports} ports · ${realLeaves} leaves · ${realSpines} spines × ${K.fabric[2].linksPerSwitch} links/leaf · ${ratio(d.oversub)}` +
     (group > 1 ? ` · 1 drawn leaf = ${group}` : '') +
+    (rackSize ? ` · ${rackSize}-GPU racks` : '') +
     (nSpines < realSpines ? ` · ${nSpines} of ${realSpines} spines drawn` : '');
   return sc;
 }
 
 // -------------------------------------------------------------------- helpers
+
+/** A point a fraction f of the way round a box, clockwise from its top-left corner. */
+function perimeter(b: Box, f: number): [number, number] {
+  const P = 2 * (b.w + b.h);
+  let d = f * P;
+  if (d < b.w) return [b.x + d, b.y - 1.5];
+  d -= b.w;
+  if (d < b.h) return [b.x + b.w + 1.5, b.y + d];
+  d -= b.h;
+  if (d < b.w) return [b.x + b.w - d, b.y + b.h + 1.5];
+  d -= b.w;
+  return [b.x - 1.5, b.y + b.h - d];
+}
 
 function pointAt(p: FrontPath, dist: number): [number, number] {
   for (let i = 1; i < p.pts.length; i++) {

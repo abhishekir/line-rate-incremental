@@ -24,7 +24,7 @@ Retune, then run `npm run sim` to see the pacing.
 | `core/save.ts` | Versioned save envelope, migrations, export strings. |
 | `core/offline.ts` | Offline catch-up (same `step()`, 1 s chunks, 8 h cap). |
 | `src/sim/` | Greedy bot + `npm run sim` balance report (`--design ID` forces one design every refresh). |
-| `src/ui/` | DOM + canvas rendering of the state. `ui/themes.ts` holds one colour palette per generation; `ui/scaleView.ts` draws the pod-and-up overview. |
+| `src/ui/` | DOM + canvas rendering of the state. `ui/themes.ts` holds one colour palette per generation; `ui/scaleView.ts` draws the pod-and-up overview, `ui/rackView.ts` one rack (scale-up domain). |
 
 Adding a later layer: add state fields (with defaults in `initialState`, so old
 saves pick them up through `mergeDefaults`), new rows in the defs tables, and
@@ -469,6 +469,47 @@ building or a cut route is visible from the top. Each view colours only its
 own layer, so when the cluster's bottleneck is another layer (often the GPU
 links inside every pod at the end of a generation) the header names it in
 amber: "▲ bottleneck: GPU links 124%, inside every pod".
+
+**North and south at every level.** Every drilled-in view (a building, a pod,
+…) gets a **▲ NORTH** band along the top: the parent level's planes as chips,
+this node's top switches wired up to them, coloured and animated by this
+node's uplink load ("5 super-spine planes → 9 other pods · uplinks 107%").
+Hover it for the numbers; click it to go up a level. Below the planes, a
+**▼ SOUTH** label says what each plane wires down to every child. On narrow
+screens both shorten.
+
+**Scale-up vs scale-out.** In the leaf-spine and pod views the GPUs are grouped
+into racks: scale-up domains outlined in blue, with a blue bus when a rack spans
+several leaves and dots that run while the GPUs compute. Leaf ↔ spine and
+GPU ↔ leaf links are scale-out and keep the load colours. A rack's size grows
+with the accelerator: 8 GPUs (a server) at first, doubling every third
+accelerator level up to a whole 1,024-GPU pod (`scaleUpSize` in
+`ui/rackView.ts`). Powers of two, so racks line up with 32-port leaves and
+1,024-GPU pods.
+
+**One rack** (`src/ui/rackView.ts`): click a rack or any GPU in it.
+
+* Top: the leaves its GPUs plug into, with their uplinks climbing north to the
+  spines (and the super-spines, inside a pod).
+* Scale-out NIC cables, one per GPU, from each compute tray up to its leaf,
+  coloured by GPU-port load. Gradient packets leave in a burst at the end of
+  each step, as in the fabric view.
+* Compute trays of 4 GPUs, painted by the same training-step pulse.
+* Scale-up switch trays below, every GPU wired to every switch (a backplane bus
+  when the mesh would be too dense). Blue dots run during the forward/backward
+  pass and go quiet while the GPUs wait on the all-reduce.
+* Side: the front-end NIC (purple: requests to serving trays) and out-of-band
+  management (grey dashed).
+* Breadcrumbs, the overview inset and the north band lead back out. Big racks
+  draw trays, leaves and switches in groups ("T1–8").
+
+The scale-up side is **drawn, not simulated**: nothing in the sim depends on
+it, and its tooltips say so. Tensor-parallel traffic stays inside a domain;
+only data-parallel gradients cross the fabric you build, which is the traffic
+the game scores. Real domains: a 72-GPU rack is one NVLink domain today, and
+the published roadmap goes to 576–1,152 GPUs
+([NVIDIA reference architecture](https://docs.nvidia.com/reference-architectures/vera-rubin-nvl72-ai-factory/network-logical-architecture),
+[NVIDIA blog](https://developer.nvidia.com/blog/nvidia-nvlink-the-scale-up-network-for-ai-factories/)).
 
 ## Pacing (bot, `npm run sim`)
 
