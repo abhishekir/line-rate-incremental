@@ -24,7 +24,7 @@ Retune, then run `npm run sim` to see the pacing.
 | `core/save.ts` | Versioned save envelope, migrations, export strings. |
 | `core/offline.ts` | Offline catch-up (same `step()`, 1 s chunks, 8 h cap). |
 | `src/sim/` | Greedy bot + `npm run sim` balance report (`--design ID` forces one design every refresh). |
-| `src/ui/` | DOM + canvas rendering of the state. `ui/themes.ts` holds one colour palette per generation; `ui/scaleView.ts` draws the pod-and-up overview, `ui/rackView.ts` one rack (scale-up domain). |
+| `src/ui/` | DOM + canvas rendering of the state. `ui/themes.ts` holds one colour palette per generation; `ui/scaleView.ts` draws the pod-and-up overview, `ui/rackView.ts` one rack (scale-up domain); `ui/tabGuard.ts` decides which tab may write the save. |
 
 Adding a later layer: add state fields (with defaults in `initialState`, so old
 saves pick them up through `mergeDefaults`), new rows in the defs tables, and
@@ -432,13 +432,41 @@ the reference except In-network reduction late.
   modules and the old serving upgrade to batching/KV-cache levels. v2 → v3 maps
   optics to the new speed list by Gbps, gives generation g accelerator level
   g − 2, sets M = 3^(g−1) and adds placeholder history records.
-* **One tab writes the save** (`src/ui/tabGuard.ts`). Opening the game claims
-  `line-rate-save-owner`; the tab that owned it saves its latest state once and
-  stops behind an "Open in another tab" dialog, and the new tab reloads from
-  that hand-off if it is newer than what it loaded. "Play here" takes the save
-  back the same way. A tab also never writes over a save newer than the one it
-  last loaded or wrote, so a tab it can't coordinate with (an older version of
-  the game) stops it instead of being overwritten.
+* **One tab writes the save** (`src/ui/tabGuard.ts`). localStorage reaches
+  each tab in one global order of writes, but late. A tab's own write wins in
+  its own view over older writes still on their way, and it still gets their
+  `storage` events (checked in Chromium). So for writes to one key, a tab can
+  tell from its view whether each came before or after its own. Claims and
+  releases therefore share one key, `line-rate-save-owner`: `C|claim`, then
+  `R|claim|to|time` when an owner has written its progress and let go, or
+  `Q|claim|to|time` when a tab that never held the save steps aside.
+  * Opening the game claims the save. The tab waits, and never writes, until a
+    release lands after its claim. That release follows the owner's final save
+    in every tab's order, so the newest claimant already sees that save: it
+    reloads from it if it is newer, otherwise it carries on.
+  * Closing or reloading the owner tab writes its progress and releases to
+    nobody. The next tab takes the save after a 500 ms pause from the moment of
+    release, in case a claim the releaser hadn't seen is still on its way.
+  * If the owner never answers (it crashed, or the browser froze it), the new
+    tab asks after 1.5 s: "Continue here". That is the player's choice to drop
+    what the old tab didn't save. If the old tab answers after all, the chosen
+    tab writes its own state back.
+  * "Play here" in a stopped tab runs the same hand-off the other way.
+  * An owner that finds a newer save nobody handed it stops writing. If no
+    release explains it within 1.5 s, something outside the protocol (an older
+    build of the game) is writing, and this tab stops rather than fight it.
+  * Where the browser refuses storage (a sandboxed frame, blocked site data),
+    the game keeps the save in memory for that tab and says so in the header and
+    the log.
+  * `tests/tabGuard.test.ts` models delivery as above, with each page's view
+    lagging by any amount, and runs thousands of random sessions. With tabs
+    opening, reloading, closing, taking the save back and saving in any order,
+    the save never loses anything an owner made, and there is never more than
+    one owner. In sessions without closes, they always settle on exactly one
+    owner. The player is asked to continue only when a release was addressed to
+    a page that reloaded before it arrived (about 5% of these deliberately
+    chaotic sessions). The model assumes one thing about timing: events arrive
+    within the 500 ms pause.
 * Offline: elapsed wall time (capped at 8 h) is simulated with the same `step()`
   in 1 s chunks. Tests check it matches live 60 fps ticking within 1%. Without
   the scheduler, offline time only earns serving income.

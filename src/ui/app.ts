@@ -69,11 +69,8 @@ import { FabricView, utilColor } from './fabricCanvas';
 import { duration, fmt, money, pct } from './format';
 import { drawLossChart, setChartTheme } from './lossChart';
 import { Shop } from './shop';
-import { TabGuard } from './tabGuard';
+import { type KV, openStorage, TabGuard } from './tabGuard';
 import { alpha, applyTheme, themeFor } from './themes';
-
-/** Which tab owns the save (see tabGuard.ts). */
-const OWNER_KEY = `${SAVE_KEY}-owner`;
 
 /** Oversubscription as "2:1". */
 function ratio(r: number): string {
@@ -111,20 +108,40 @@ export class App {
   private guard!: TabGuard;
   /** Another tab owns the save: this one stopped. */
   private paused = false;
+  /** localStorage, or an in-memory stand-in where the browser refuses it. */
+  private store: KV;
+  private persistent: boolean;
+  /** The state as last saved (with savedAt 0), to tell whether there is anything to flush. */
+  private savedBody = '';
 
   constructor(private root: HTMLElement) {
+    const local = openStorage(() => window.localStorage);
+    this.store = local.kv;
+    this.persistent = local.persistent;
     const loaded = this.load();
     this.s = loaded.state;
-    this.guard = new TabGuard(localStorage, { save: SAVE_KEY, owner: OWNER_KEY }, {
-      flush: () => this.save(),
-      stale: () => this.showElsewhere(),
-      newer: () => location.reload(),
+    this.guard = new TabGuard(
+      local.kv,
+      openStorage(() => window.sessionStorage).kv,
+      { save: SAVE_KEY, owner: `${SAVE_KEY}-owner`, token: `${SAVE_KEY}-handoff` },
+      {
+        flush: (force) => {
+          if (force || serialize(this.s, 0) !== this.savedBody) this.save();
+        },
+        stale: () => this.showElsewhere(),
+        adopt: () => location.reload(),
+        ready: () => this.resume(),
+        waiting: () => this.showWaiting(),
+      },
+    );
+    window.addEventListener('storage', (e) => {
+      if (e.storageArea === local.kv) this.guard.event(e.key);
     });
     this.guard.start(loaded.savedAt);
-    window.addEventListener('storage', (e) => {
-      if (e.storageArea === localStorage) this.guard.event(e.key, e.newValue);
-    });
     this.build();
+    if (!local.persistent) {
+      this.log('warn', "This browser won't let the game store data here, so progress lasts only until you close the tab. Menu → Export keeps a copy.");
+    }
     if (loaded.savedAt) {
       const away = (Date.now() - loaded.savedAt) / 1000;
       if (away > 5) {
@@ -136,7 +153,12 @@ export class App {
     this.d = derive(this.s);
     this.log('info', this.s.time < 1 ? 'Cluster online. One GPU, one switch. Train something.' : 'Welcome back.');
     setInterval(() => this.save(), K.autosaveSeconds * 1000);
-    window.addEventListener('beforeunload', () => this.save());
+    // Closing or reloading: write what's unsaved and free the save for the next tab.
+    window.addEventListener('pagehide', () => this.guard.leave());
+    // Back from the back/forward cache: the save may have moved on. Start over.
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted) location.reload();
+    });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) this.save();
     });
@@ -148,12 +170,12 @@ export class App {
 
   private load(): { state: GameState; savedAt: number } {
     try {
-      const raw = localStorage.getItem(SAVE_KEY);
+      const raw = this.store.getItem(SAVE_KEY);
       if (raw) return deserialize(raw);
     } catch (err) {
       console.error('Save failed to load; starting fresh.', err);
       try {
-        localStorage.setItem(SAVE_KEY + '-corrupt-' + Date.now(), localStorage.getItem(SAVE_KEY) ?? '');
+        this.store.setItem(SAVE_KEY + '-corrupt-' + Date.now(), this.store.getItem(SAVE_KEY) ?? '');
       } catch {
         /* ignore */
       }
@@ -161,53 +183,61 @@ export class App {
     return { state: initialState((Math.random() * 2 ** 32) >>> 0), savedAt: 0 };
   }
 
-  /** Write the save, unless another tab owns it or has saved newer progress. */
+  /** Write the save, unless this tab doesn't own it (see tabGuard.ts). */
   save(): void {
     if (!this.guard.canWrite()) return;
     try {
       const at = this.guard.nextSavedAt();
-      localStorage.setItem(SAVE_KEY, serialize(this.s, at));
+      this.store.setItem(SAVE_KEY, serialize(this.s, at));
       this.guard.wrote(at);
+      this.savedBody = serialize(this.s, 0);
       this.lastSave = Date.now();
     } catch (err) {
       console.error('Autosave failed', err);
     }
   }
 
+  /** A full-screen notice about the save's owner; only one at a time. */
+  private ownerNotice(title: string, text: string, button: HTMLButtonElement): void {
+    for (const m of document.querySelectorAll('.modal-back')) m.remove();
+    document.body.append(
+      h('div.modal-back.owner-notice', {}, h('div.modal', {}, h('h2', {}, title), h('p', {}, text), h('div.row', {}, button))),
+    );
+    button.focus();
+  }
+
   /** The game is open in another tab, which now owns the save: stop here. */
   private showElsewhere(): void {
     this.paused = true;
-    for (const m of document.querySelectorAll('.modal-back')) m.remove();
-    const play = h('button.btn.primary', { onclick: () => this.playHere() }, 'Play here') as HTMLButtonElement;
-    document.body.append(
-      h(
-        'div.modal-back',
-        {},
-        h(
-          'div.modal',
-          {},
-          h('h2', {}, 'Open in another tab'),
-          h('p', {}, 'Line Rate is running in another tab, and that tab is saving your progress. This one has stopped so it can never overwrite newer progress.'),
-          h('div.row', {}, play),
-        ),
-      ),
+    const play = h('button.btn.primary', {}, 'Play here') as HTMLButtonElement;
+    play.onclick = () => {
+      play.disabled = true;
+      play.textContent = 'Asking the other tab…';
+      this.guard.reclaim();
+    };
+    this.ownerNotice(
+      'Open in another tab',
+      'Line Rate is running in another tab, and that tab is saving your progress. This one has stopped so it can never overwrite newer progress.',
+      play,
     );
-    play.focus();
   }
 
-  /** Take the save back: the other tab writes its latest state, then this one reloads from it. */
-  private playHere(): void {
-    let done = false;
-    const go = () => {
-      if (done) return;
-      done = true;
-      location.reload();
-    };
-    window.addEventListener('storage', (e) => {
-      if (e.key === SAVE_KEY) go();
-    });
-    this.guard.claim();
-    setTimeout(go, 600);
+  /** The tab that owned the save hasn't handed it over. */
+  private showWaiting(): void {
+    this.paused = true;
+    const go = h('button.btn.primary', { onclick: () => this.guard.continueHere() }, 'Continue here') as HTMLButtonElement;
+    this.ownerNotice(
+      'Waiting for your other tab',
+      "Line Rate is open in another tab that hasn't handed over its progress yet. This tab will carry on as soon as it does. " +
+        "If you closed that tab or it stopped responding, continue here: anything it didn't save is lost.",
+      go,
+    );
+  }
+
+  /** This tab owns the save: drop any owner notice and run. */
+  private resume(): void {
+    this.paused = false;
+    document.querySelector('.owner-notice')?.remove();
   }
 
   // ------------------------------------------------------------ main loop
@@ -219,7 +249,8 @@ export class App {
       requestAnimationFrame((t) => this.frame(t));
       return;
     }
-    if (dt < 0) dt = 0;
+    // Waiting for another tab's hand-off: no time passes here, so nothing is lost when it arrives.
+    if (dt < 0 || this.guard.role !== 'owner') dt = 0;
     const events: GameEvent[] = [];
     if (dt > 5) {
       // Tab was suspended: catch up like offline progress.
@@ -611,7 +642,7 @@ export class App {
     setText(E.util, d.nTrain > 0 ? pct(d.util) : '—');
     E.util.style.color = d.util > 0.95 ? '' : d.util > 0.6 ? 'var(--yellow)' : 'var(--red)';
     const ago = Math.round((Date.now() - this.lastSave) / 1000);
-    setText(E.saveInd, ago < 2 ? 'saved' : `saved ${ago}s ago`);
+    setText(E.saveInd, !this.persistent ? 'not saved: storage blocked' : ago < 2 ? 'saved' : `saved ${ago}s ago`);
 
     // Training controls
     setHidden(E.trainBtn, sched);
