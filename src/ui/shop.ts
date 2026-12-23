@@ -58,6 +58,8 @@ export function shopVisible(s: GameState, def: UpgradeDef): boolean {
 export function previewEffect(s: GameState, id: string): { dTok: number; dInc: number; ports?: number } | null {
   const t = cloneState(s);
   t.money = N.of(1e300);
+  // An incident is temporary, a purchase isn't: show what it does on a healthy cluster.
+  t.incident = null;
   const before = derive(t);
   const portsBefore = t.fabric.ports;
   if (buy(t, id) !== 1) return null;

@@ -153,6 +153,29 @@ export const K = {
     cutDuration: 90,
   },
 
+  /**
+   * Incidents (defs/incidents.ts): a fault slows training until the player
+   * diagnoses it or on-call finds it. Never at the same time as an elephant
+   * flow or a dark switch.
+   */
+  incident: {
+    /** Capabilities needed before the first one. */
+    fromCaps: 2,
+    firstDelay: 75,
+    minGap: 210,
+    gapJitter: 180,
+    /** Most of its throughput a cluster can lose to one incident. */
+    worstHit: 0.6,
+    /** Seconds until on-call finds it if the player doesn't. */
+    duration: 90,
+    /** Seconds one check takes. */
+    checkTime: 3,
+    /** Seconds the crew is tied up by a wrong fix. */
+    wrongTime: 10,
+    /** Bounty in seconds of income: right first time, on the second try, later. */
+    bountySeconds: [60, 20, 0],
+  },
+
   // ---- Economy ----
   startMoney: 15,
   grantIncome: 1,
@@ -204,6 +227,35 @@ export const K = {
     accelPerGpu: extend([1e5, 1e7, 6e7, 4e8, 3e9, 2e10], 5, 47),
     /** Optics tiers a build climbs per generation (start = top − this). */
     tiersPerRun: 2,
+  },
+
+  // ---- Research (defs/research.ts) ----
+  research: {
+    /** Points for a refresh at the gate. */
+    perRefresh: 1,
+    /**
+     * Overtraining: one more point at each of these multiples of the gate's
+     * tokens. Tokens come in at a steady rate by then, so the marks add about
+     * 7, 20 and 45% to a run.
+     */
+    overtrainAt: [1.1, 1.3, 1.7],
+    /** Node costs along each branch. */
+    costs: [1, 3, 5],
+    /** Warm start: capabilities a new build already has. */
+    warmCaps: 3,
+    curation: 1.15,
+    synthetic: 1.25,
+    cabling: 0.4,
+    errorFeedback: 1.15,
+    /** Serving tokens per GPU, by node. */
+    routing: 1.15,
+    speculative: 1.35,
+    distilled: 1.9,
+    /** Runbooks: time a check or a wrong fix takes. Seasoned on-call: how much incidents hurt, and how long. */
+    runbooks: 0.5,
+    oncall: 0.5,
+    /** Blameless postmortems: training boost after a first-try diagnosis, and its seconds. */
+    postmortem: { boost: 1.6, seconds: 90 },
   },
 
   // ---- Offline ----

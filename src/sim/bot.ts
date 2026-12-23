@@ -5,7 +5,14 @@
  * the serving split, rebalances when skew builds up, and fights elephants.
  */
 import {
+  applyFix,
+  buyResearch,
   CAPABILITIES,
+  healthy,
+  researchBlocker,
+  researched,
+  researchGain,
+  startCheck,
   K,
   N,
   UPGRADES,
@@ -63,7 +70,21 @@ export interface BotConfig {
   design?: string;
   /** Seconds before an active player notices a dark spine and replaces it. */
   replaceAfter: number;
+  /**
+   * Seconds from the start of an incident to the right fix (one check on the
+   * way). Infinity: leave them all to on-call.
+   */
+  diagnoseAfter: number;
+  /** Stay past the gate until the refresh pays this many research points (0: use prestigeWait). A list gives one per generation; the last repeats. */
+  holdFor: number | number[];
+  /** Research to buy, in this order, as points come in. */
+  research: string[];
 }
+
+/** Roughly by how much each point speeds a build up (measured one node at a time). */
+export const RESEARCH_ORDER = [
+  'warmStart', 'preplumbed', 'routing', 'curation', 'speculative', 'synthetic', 'cabling', 'errorFeedback', 'distilled', 'runbooks', 'oncall', 'postmortems',
+];
 
 export const DEFAULT_BOT: BotConfig = {
   clicksPerSec: 4,
@@ -74,6 +95,9 @@ export const DEFAULT_BOT: BotConfig = {
   respectReveal: true,
   naive: false,
   replaceAfter: 10,
+  diagnoseAfter: 15,
+  holdFor: 0,
+  research: RESEARCH_ORDER,
 };
 
 export interface TimelineEntry {
@@ -113,6 +137,8 @@ export interface BotResult {
     run: number;
     duration: number;
     prestigeMult: number;
+    /** Research points the refresh paid. */
+    points: number;
     /** ASIC design this generation ran on. */
     design: string | null;
     /** End of run: what bound training, and what the next refresh is. */
@@ -126,14 +152,15 @@ export interface BotResult {
 const AUTOMATION = new Set(['scheduler', 'autoRebalance', 'opsAgent', 'admission', 'autoscaler']);
 
 function tokenRate(s: GameState, cfg: BotConfig): number {
-  const d = derive(s);
+  // An incident is over in seconds: value purchases on the healthy cluster.
+  const d = derive(healthy(s));
   const thr = N.toNumber(d.throughput);
   return level(s, 'scheduler') > 0 ? thr : thr * cfg.clicksPerSec * K.clickSeconds;
 }
 
 function score(s: GameState, cfg: BotConfig): number {
   const tr = Math.max(1e-9, tokenRate(s, cfg));
-  const inc = Math.max(1e-9, N.toNumber(derive(s).income));
+  const inc = Math.max(1e-9, N.toNumber(derive(healthy(s)).income));
   return cfg.tokenWeight * Math.log(tr) + (1 - cfg.tokenWeight) * Math.log(inc);
 }
 
@@ -185,7 +212,7 @@ function evalBundle(s: GameState, ids: string[], base: number, cfg: BotConfig): 
 
 /** The fix the UI's bottleneck note names, so a player sees it before it is half affordable. */
 function namedFix(s: GameState): string | null {
-  const d = derive(s);
+  const d = derive(healthy(s));
   if (d.nTrain <= 0 || d.bottleneck === 'compute') return null;
   if (d.bottleneck === 'ports') return 'optics';
   return layerItem(s, d.hotLevel);
@@ -406,6 +433,16 @@ export function runBot(opts: {
         const full = (s.failure.level ?? 1) === 1 ? K.failure.duration : K.failure.cutDuration;
         if (full - s.failure.remaining >= cfg.replaceAfter) replaceSwitch(s, events);
       }
+      if (!cfg.naive && s.incident && Number.isFinite(cfg.diagnoseAfter)) {
+        startCheck(s, 'steps');
+        if (s.incident.age >= cfg.diagnoseAfter) applyFix(s, s.incident.kind, events);
+      }
+      // Strictly in order: save up for the next node rather than skip ahead.
+      for (const id of cfg.naive ? [] : cfg.research) {
+        if (researched(s, id)) continue;
+        if (researchBlocker(s, id) !== null) break;
+        buyResearch(s, id, events);
+      }
     }
 
     for (const e of events) {
@@ -432,6 +469,9 @@ export function runBot(opts: {
             log('first elephant flow');
           }
           break;
+        case 'research':
+          log(`research: ${e.id}`);
+          break;
         default:
           break;
       }
@@ -442,12 +482,15 @@ export function runBot(opts: {
       snapshots.push(snap(s, run));
     }
 
-    if (canPrestige(s) && (s.caps > gateCaps(s.prestige.generation) || (prestigeAt >= 0 && s.time >= prestigeAt))) {
+    const hold = Array.isArray(cfg.holdFor) ? cfg.holdFor[Math.min(runs.length, cfg.holdFor.length - 1)] : cfg.holdFor;
+    const ready = hold > 0 ? researchGain(s) >= hold : s.caps > gateCaps(s.prestige.generation) || (prestigeAt >= 0 && s.time >= prestigeAt);
+    if (canPrestige(s) && ready) {
       const gap = s.time - lastPurchase;
       if (gap > worstGap.gap) worstGap = { gap, at: s.time };
       maxGap.push({ run, ...worstGap });
       const mult = prestigeGain(s);
-      const d = derive(s);
+      const points = researchGain(s);
+      const d = derive(healthy(s));
       const next = 'network';
       const hwGain = refreshHardwareGain(s);
       log(
@@ -460,6 +503,7 @@ export function runBot(opts: {
         run,
         duration: s.time,
         prestigeMult: mult,
+        points,
         design: s.prestige.design,
         end: { util: d.util, uPort: d.uPort, uFabric: d.uFabric, knee: d.knee, next, hwGain, gpus: d.gpus },
       });
@@ -476,7 +520,7 @@ export function runBot(opts: {
   }
   if (runs.length < run) {
     maxGap.push({ run, ...worstGap });
-    runs.push({ run, duration: s.time, prestigeMult: NaN, design: s.prestige.design });
+    runs.push({ run, duration: s.time, prestigeMult: NaN, points: 0, design: s.prestige.design });
   }
   return { timeline, snapshots, maxGap, runs, spend, finalState: s };
 }

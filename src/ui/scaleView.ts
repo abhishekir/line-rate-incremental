@@ -420,7 +420,8 @@ export class ScaleOverview {
     ctx.font = `10px ${MONO}`;
     ctx.textAlign = 'left';
     // This view colours one layer; when the cluster's bottleneck is another one, say where.
-    const elsewhere = bottleneckElsewhere(d, info.level);
+    // During an incident that isn't what is wrong.
+    const elsewhere = s.incident ? null : bottleneckElsewhere(d, info.level);
     const tail = elsewhere ? `▲ bottleneck: ${elsewhere}` : !path.length ? 'click a group to look inside' : '';
     const speed = `  · ${linkLabel(d.linkSpeed)} links`;
     if (right + ctx.measureText(speed).width < w - 24 - ctx.measureText(tail).width) ctx.fillText(speed, right, 16);

@@ -18,13 +18,15 @@ Retune, then run `npm run sim` to see the pacing.
 | `core/defs/generations.ts` | Generation names, mottos, per-generation optics and accelerator limits, refresh gates. |
 | `core/defs/designs.ts` | Switch ASIC designs offered at each tape-out and their rule changes (`designFx`). |
 | `core/defs/scale.ts` | Fabric stages past leaf-spine: scale tiers, GPU lot size, upper switching layers, stage gates. |
+| `core/defs/incidents.ts` | Incident kinds, what each check reads, where the fault sits. |
+| `core/defs/research.ts` | The permanent research tree. |
 | `core/derive.ts` | `derive(state)` → every rate the UI and bot show (throughput, utilization, income…). |
 | `core/tick.ts` | `step(state, dt)` mutates; `tick(state, dt)` is the pure wrapper. Both subdivide into ≤ 0.25 s substeps. |
 | `core/actions.ts` | Player actions: train step, buy, rebalance, serving split, refresh (prestige). |
 | `core/save.ts` | Versioned save envelope, migrations, export strings. |
 | `core/offline.ts` | Offline catch-up (same `step()`, 1 s chunks, 8 h cap). |
 | `src/sim/` | Greedy bot + `npm run sim` balance report (`--design ID` forces one design every refresh). |
-| `src/ui/` | DOM + canvas rendering of the state. `ui/themes.ts` holds one colour palette per generation; `ui/scaleView.ts` draws the pod-and-up overview, `ui/rackView.ts` one rack (scale-up domain); `ui/tabGuard.ts` decides which tab may write the save. |
+| `src/ui/` | DOM + canvas rendering of the state. `ui/themes.ts` holds one colour palette per generation; `ui/scaleView.ts` draws the pod-and-up overview, `ui/rackView.ts` one rack (scale-up domain); `ui/incidentPanel.ts` and `ui/researchPanel.ts` are the incident card and the research dialog; `ui/tabGuard.ts` decides which tab may write the save. |
 
 Adding a later layer: add state fields (with defaults in `initialState`, so old
 saves pick them up through `mergeDefaults`), new rows in the defs tables, and
@@ -292,6 +294,20 @@ Generations follow the hardware cadence:
   [arXiv 2403.05812](https://arxiv.org/abs/2403.05812)). The carried-over `M`
   stands for this, and applies to training only.
 
+Incidents follow failures reported from production:
+
+* ByteDance's MegaScale found that about 0.5% of machines were substantially
+  slower and that the slowest one sets the pace of training, and it met stalls
+  and slowdowns from flapping network interfaces
+  ([arXiv 2402.15627](https://arxiv.org/abs/2402.15627)).
+* Microsoft describes NIC pause-frame storms on its lossless Ethernet
+  ([RDMA over Commodity Ethernet at Scale](https://www.microsoft.com/en-us/research/?p=317771)).
+* Correlated hash functions along a path polarize traffic
+  ([USENIX ATC 2022](https://par.nsf.gov/servlets/purl/10420249)).
+* Meta's collectives admit traffic at the receiver's pace to limit congestion,
+  which is what "Pace the senders" stands for
+  ([engineering.fb.com](https://engineering.fb.com/2024/08/05/data-center-engineering/roce-network-distributed-ai-training-at-scale/)).
+
 Simplification: real chassis switches usually spray cells across fabric
 modules, so they have no ECMP hash imbalance. The game applies ECMP at the
 chassis stage to introduce the mechanic before leaf-spine, where it is real.
@@ -361,8 +377,8 @@ When every later generation re-earned it, the bonuses compounded (×26 per
 refresh by generation 12 against ×6 more tokens per gate) and runs collapsed to
 seconds.
 
-Resets money, tokens, GPUs, fabric, upgrades and capabilities. Keeps M, the
-discoveries (revealed UI), toggles and the scheduler (shipped in firmware).
+Resets money, tokens, GPUs, fabric, upgrades and capabilities. Keeps M, research,
+the discoveries (revealed UI), toggles and the scheduler (shipped in firmware).
 
 **Why every generation ends network-bound.** The new accelerator (×2 compute,
 ×2 traffic per port) arrives mid-run and is priced like the top optics tier,
@@ -419,6 +435,86 @@ with one, so the remaining decisions are the design-specific ones.
 None of the designs is a trap or a must-pick: every one stays within ~20% of
 the reference except In-network reduction late.
 
+## Research: when to refresh
+
+`core/defs/research.ts`. Refreshing at the gate pays 1 research point. Training
+on pays one more at each of three marks, as multiples of the gate's tokens
+(×1.1, ×1.3, ×1.7: about 7, 20 and 45% more time in a generation 1 run). The
+refresh card and the tape-out dialog show what refreshing now pays and how long
+the next point takes. Diagnosing each kind of incident on the first try pays
+1 point, once per save.
+
+Points buy permanent nodes, in order along four branches (1, 3, then 5 points):
+
+| Branch | 1 point | 3 points | 5 points |
+| --- | --- | --- | --- |
+| Training | Warm start: 3 capabilities from the start | Data curation: training ×1.15 | Synthetic data: ×1.25 more |
+| Network | Pre-plumbed fiber: start one optics speed higher | Structured cabling: switches, ports, optics ×0.4 cost | Error-feedback compression: ×1.15 tokens per Gbps |
+| Serving | Cache-aware routing: ×1.15 per serving GPU | Speculative decoding: ×1.35 more | Distilled serving model: ×1.9 more |
+| Operations | Runbooks: checks and wrong fixes ×0.5 time | Seasoned on-call: incidents half as bad, half as long | Blameless postmortems: training ×1.6 for 90 s after a first-try diagnosis |
+
+**When should you refresh?** There is no one answer. Greedy bot, reference
+design, refreshing the moment the policy allows, minutes for 14 generations:
+
+| Policy | Seed 1 | Seed 2 | Seed 3 |
+| --- | --- | --- | --- |
+| At the gate, never spends points | 338 | | |
+| Always at the gate (1 point) | 253 | 253 | 253 |
+| Always 2 points | 251 | | |
+| 3 points ×3, then 2 ×3, then 1 | 240 | 239 | 239 |
+
+Early points pay back over every later generation, so staying is worth it early
+and not late. Over 3 generations refreshing at the gate is fastest, and always
+taking all 4 points was slowest (29% over 8 generations, measured while tuning,
+with slightly later marks). One node on its own, without the ones before it,
+takes the bot's generation 4 from 29.9 min to:
+synthetic data 24.6, postmortems 24.9, error feedback 25.3, curation 26.0,
+distilled model 26.1, speculative decoding 28.0, cabling 28.1, pre-plumbed 28.3,
+routing 28.9, warm start 29.6. Runbooks save clicks and waiting, not bot time;
+seasoned on-call is worth 2.3 min to a player who leaves incidents alone.
+
+With research, generations from the fifth on take the bot 10–18 min to the gate
+instead of 18–29. `K.prestige.algoGain` is the lever if that is too fast.
+
+Whole capabilities would not work as marks: the next one past the gate is about
+90 minutes away in generation 1.
+
+## Incidents: find out what is wrong
+
+`core/defs/incidents.ts`. From the chassis stage and capability 2 on, something
+breaks every 3.5–6.5 minutes: training slows down and the game says by how much,
+not why. Each kind moves the four fabric meters its own way (each meter shows
+its usual value during an incident), and one check settles it:
+
+| Kind | From gen | Hottest link | Imbalance | Congestion loss | Deciding check | Fix |
+| --- | --- | --- | --- | --- | --- | --- |
+| Flapping optic | 1 | usual | usual | usual | Link errors | Replace the optic |
+| Straggler GPU | 1 | quieter | usual | usual | GPU step times | Drain the slow GPU |
+| Hash polarization | 1 | hotter | up | up | Uplink spread | New hash seed per tier |
+| Incast | 2 | usual | usual | up | Queues & drops | Pace the senders |
+| Pause storm | 3 | near silent | usual | usual | Pause frames | Shut the pausing port |
+
+* A check takes 3 s (6 s for switch counters on merchant silicon) and says what
+  the counter shows, never what it means. Hovering the link or GPU at fault
+  shows the same counters for free, and the view gives it away to a sharp eye: a
+  bad optic flickers, a straggler still computes while the rest wait, a pause
+  storm fills the buffers of one leaf.
+* The right fix pays 60 s of income, 20 s after one wrong guess, nothing after
+  two. A wrong fix ties up the crew for 10 s. After 90 s on-call finds it.
+  Either way a postmortem explains the cause.
+* An incident costs 35–55% of training, at most 60% on a fabric that was already
+  overloaded. With admission control the hottest link is held at the knee, so
+  hash polarization shows in imbalance and congestion loss only.
+* One mystery at a time: incidents, elephant flows and dark switches wait for
+  each other, and a new fabric stage clears an incident. A packet-spraying ASIC
+  never polarizes. The shop, the ops agent and "Fit training to fabric" look at
+  the cluster without its incident.
+* From generation 2 the note under the fabric names the bottleneck but not the
+  fix. "What would fix it?" shows it for 20 s.
+
+Rebalancing doesn't cure polarization: one new seed for every tier keeps the
+tiers correlated and only moves the pile-up.
+
 ## Saves and offline
 
 * `localStorage["line-rate-save"]` = `{ v, savedAt, state }`, autosaved every 10 s
@@ -427,11 +523,12 @@ the reference except In-network reduction late.
   "Are you sure you want to lose all your progress in this save?" in a second
   dialog (Cancel is focused; Esc cancels) before it replaces the save with a
   fresh generation 1.
-* Loading runs `MIGRATIONS[v]` up to `SAVE_VERSION` (now 3), then fills any
+* Loading runs `MIGRATIONS[v]` up to `SAVE_VERSION` (now 4), then fills any
   missing fields from `initialState()`. v1 → v2 converts uplink counts to fabric
   modules and the old serving upgrade to batching/KV-cache levels. v2 → v3 maps
   optics to the new speed list by Gbps, gives generation g accelerator level
-  g − 2, sets M = 3^(g−1) and adds placeholder history records.
+  g − 2, sets M = 3^(g−1) and adds placeholder history records. v3 → v4 pays one
+  research point for each refresh already made.
 * **One tab writes the save** (`src/ui/tabGuard.ts`). localStorage reaches
   each tab in one global order of writes, but late. A tab's own write wins in
   its own view over older writes still on their way, and it still gets their
@@ -548,6 +645,9 @@ the published roadmap goes to 576–1,152 GPUs
 
 ## Pacing (bot, `npm run sim`)
 
+The tables here were measured before incidents and research, which change run
+lengths: see [Research](#research-when-to-refresh) for current ones.
+
 Greedy bot, 4 clicks/s, seed 1. "Naive" = `--naive` (cheapest-first, never
 touches the split, never rebalances). Both refresh 5 minutes after the gate.
 
@@ -625,6 +725,9 @@ between the top optics and the new accelerator; the refresh card says so.
 
 * `?speed=10` in the URL runs the sim 10× faster.
 * `window.lineRate.give(1e6)`, `window.lineRate.buy('gpu', 10)` in the console.
+* `npm run sim -- --hold 2` refreshes once it pays 2 points (`--hold 3,3,1`: by
+  generation, the last one repeating). `--ignore-incidents` leaves them to
+  on-call, `--no-research` never spends points.
 * `npm run sim -- --runs 2 --spend` (spend breakdown), `--naive` (cheapest-first
   player that never touches the split or rebalances), `--cps 2`.
 * `npx tsx src/sim/tune.ts 18 groupPrice=2` overrides `K.scale` fields and

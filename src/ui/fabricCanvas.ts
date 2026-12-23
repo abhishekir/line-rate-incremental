@@ -13,13 +13,13 @@
  * Hovering any element shows its live numbers.
  */
 import { hash01 } from '../core/rng';
-import { K, level, N, type Derived, type GameState } from '../core';
+import { faultNumbers, K, level, N, type Derived, type GameState } from '../core';
 import { h, setupCanvas } from './dom';
 import { fmt, pct } from './format';
 import { linkLabel, tierLabel } from '../core';
 import { THEMES, type Theme } from './themes';
 import { drawNorthBand, northOf, northRows, NORTH_H, pill, ScaleOverview, viewInfo, type North, type ScaleHit } from './scaleView';
-import { gpuRows, paintTile, RackView, roles, SCALE_UP, scaleUpSize, scaleUpSwitches, type Pulse, type RackHit, type RackLoads, type Role } from './rackView';
+import { faultAt, gpuRows, paintTile, type Fault, RackView, roles, SCALE_UP, scaleUpSize, scaleUpSwitches, type Pulse, type RackHit, type RackLoads, type Role } from './rackView';
 
 interface Box {
   x: number;
@@ -62,6 +62,8 @@ interface SLink {
   /** ECMP weight relative to the mean (uplinks). */
   weight: number;
   elephant: boolean;
+  /** This link's optic is flapping (an incident). */
+  flap: boolean;
 }
 
 interface STile {
@@ -185,6 +187,8 @@ export class FabricView {
   private rehashFlash = 0;
   private lastHashSeed = -1;
   private elephantT = 0;
+  /** Where the active incident sits in the fabric drawn here; null if there is none, or it is in another pod. */
+  private fault: Fault | null = null;
   private mouse: { x: number; y: number } | null = null;
   private pinned = false;
   private hovered = false;
@@ -330,6 +334,7 @@ export class FabricView {
       this.navigate([]);
     }
     this.podView = false;
+    this.setFault(s, 0, Infinity);
     if (s.fabric.stage >= 3) {
       const v = viewInfo(s, d.gpus, this.nav);
       this.nav = v.path;
@@ -348,6 +353,7 @@ export class FabricView {
       this.podNorth = northOf(s, d, this.nav);
       const share = d.gpus > 0 ? d.nServe / d.gpus : 0;
       const g = v.info.nodeGpus;
+      this.setFault(s, v.info.offset, v.info.nodePorts);
       s = { ...s, fabric: { ...s.fabric, stage: 2, ports: v.info.nodePorts } };
       d = { ...d, gpus: g, nServe: g * share, litSwitches: Math.ceil(g / K.fabric[2].portsPerSwitch) };
     } else this.podNorth = null;
@@ -384,6 +390,23 @@ export class FabricView {
     this.drawHighlight(ctx, sc);
     this.drawOverlay(ctx, s, d, sc, w, h);
     this.updateTip(s, d, sc);
+  }
+
+  private setFault(s: GameState, offset: number, ports: number): void {
+    const inc = s.incident;
+    const gpu = inc ? inc.gpu - offset : -1;
+    this.fault = inc && gpu >= 0 && gpu < ports ? { kind: inc.kind, gpu, plane: inc.plane, n: faultNumbers(inc) } : null;
+  }
+
+  /** Is this uplink one from the faulty GPU's line card / leaf (and, with `plane`, to the faulty spine)? */
+  private atFault(s: GameState, sc: Scene, l: SLink, plane: boolean): boolean {
+    const f = this.fault;
+    if (!f || l.kind !== 'up' || !l.lit) return false;
+    const sw = sc.nodes[l.sw];
+    const at = Math.floor(f.gpu / K.fabric[Math.min(2, s.fabric.stage)].portsPerSwitch);
+    if (at < sw.idx || at >= sw.idx + sw.count) return false;
+    const planes = sc.nodes.filter((n) => n.kind === 'spine' || n.kind === 'fm').length;
+    return !plane || sc.nodes[l.other].idx === Math.min(f.plane, planes - 1);
   }
 
   /** Advance the training step and work out how GPUs should look this frame. */
@@ -466,7 +489,7 @@ export class FabricView {
     }
     if (this.time - this.lastTip > 0.15) {
       this.lastTip = this.time;
-      const rows = this.rackView.describe(s, d, hit);
+      const rows = this.rackView.describe(s, d, hit, this.fault);
       if (!rows) {
         this.tip.classList.add('hidden');
         return;
@@ -571,6 +594,7 @@ export class FabricView {
     const scale = rawSum > 0 ? Math.max(0, n - hot) / rawSum : 0;
     for (const l of sc.links) {
       l.elephant = false;
+      l.flap = this.fault?.kind === 'optic' && this.atFault(s, sc, l, true);
       l.target = 0;
     }
     sc.lit.forEach((li, k) => {
@@ -759,9 +783,15 @@ export class FabricView {
   private drawLinks(ctx: CanvasRenderingContext2D, sc: Scene, d: Derived, dt: number): void {
     const ease = 1 - Math.exp(-dt * 5);
     const dense = sc.links.length > 160;
+    const down = this.time % 1.7 < 0.45;
     for (const l of sc.links) {
       l.shown += (l.target - l.shown) * ease;
-      if (!l.lit) {
+      if (l.flap && down) {
+        // The optic drops the link for a moment, again and again.
+        ctx.strokeStyle = 'rgba(255,93,93,0.5)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 5]);
+      } else if (!l.lit) {
         ctx.strokeStyle = 'rgba(42,55,69,0.55)';
         ctx.lineWidth = 1;
         ctx.setLineDash([2, 4]);
@@ -932,8 +962,28 @@ export class FabricView {
   }
 
   private drawTiles(ctx: CanvasRenderingContext2D, s: GameState, d: Derived, sc: Scene): void {
-    for (const t of sc.tiles) paintTile(ctx, t.box, t.role, t.slot, this.frame, this.theme);
-    void s;
+    const f = this.fault;
+    for (const t of sc.tiles) {
+      const here = faultAt(f, t.gpu, t.count);
+      // A straggler is still computing while everyone else already waits for it.
+      const pulse = here?.kind === 'straggler' ? { ...this.frame, computing: true, fillT: this.phase } : this.frame;
+      paintTile(ctx, t.box, t.role, t.slot, pulse, this.theme);
+      // Incast: packets fall out of the queue at this GPU's port.
+      if (here?.kind === 'incast' && this.sparks.length < 60 && Math.random() < 0.25)
+        this.sparks.push({ x: t.box.x + t.box.w / 2, y: t.box.y, vx: (Math.random() - 0.5) * 30, vy: -10 - Math.random() * 20, life: 0.8 });
+    }
+    if (f?.kind === 'pfc') {
+      // A pause storm: the switch's buffers are full although nothing moves.
+      ctx.fillStyle = 'rgba(255,159,67,0.9)';
+      for (const l of sc.links) {
+        if (!this.atFault(s, sc, l, false)) continue;
+        const len = Math.hypot(l.ax - l.bx, l.ay - l.by) || 1;
+        for (let i = 0; i < 8; i++) {
+          const k = (6 + i * 3) / len;
+          ctx.fillRect(l.bx + (l.ax - l.bx) * k - 1.5, l.by + (l.ay - l.by) * k - 1, 3, 2);
+        }
+      }
+    }
     void d;
   }
 
@@ -1333,14 +1383,17 @@ export class FabricView {
         ['ECMP share', `${l.weight.toFixed(2)}× the mean`],
       ];
       if (kvShare > 0.005) rows.push(['Traffic', `gradients ${pct(1 - kvShare)} · KV cache ${pct(kvShare)}`]);
+      if (s.incident) rows.push(['Corrupted packets', l.flap ? `1 in ${this.fault!.n.packetsPerError}` : 'none'], ['Link downs', l.flap ? `${this.fault!.n.linkDowns} this minute` : '0']);
       if (l.elephant) rows.push('An elephant flow is pinned to this link. Rebalance to split it.');
       else if (l.shown > d.knee) rows.push(`Past the ${pct(d.knee)} knee: queues build, latency climbs${l.shown > 1 ? ', packets drop' : ''}.`);
       return rows;
     }
     const t = sc.tiles[hit.i];
-    const where = s.fabric.stage === 0 ? `port ${t.slot + 1}` : `${s.fabric.stage === 1 ? 'line card' : 'leaf'} ${sc.nodes[t.sw].idx + 1}, port ${t.slot + 1}`;
+    // From the GPU, not the drawn node: one drawn leaf can stand for several.
+    const per = K.fabric[Math.min(2, s.fabric.stage)].portsPerSwitch;
+    const where = s.fabric.stage === 0 ? `port ${t.slot + 1}` : `${s.fabric.stage === 1 ? 'line card' : 'leaf'} ${Math.floor(t.gpu / per) + 1}, port ${(t.gpu % per) + 1}`;
     const title = t.count > 1 ? `GPUs ${t.gpu + 1}–${t.gpu + t.count}` : `GPU ${t.gpu + 1}`;
-    const rows = gpuRows(s, d, t.role, title, where, sc.rackSize ? [['Rack', `${Math.floor(t.gpu / sc.rackSize) + 1} (${sc.rackSize}-GPU scale-up domain)`]] : []);
+    const rows = gpuRows(s, d, t.role, title, where, sc.rackSize ? [['Rack', `${Math.floor(t.gpu / sc.rackSize) + 1} (${sc.rackSize}-GPU scale-up domain)`]] : [], faultAt(this.fault, t.gpu, t.count));
     if (sc.rackSize) rows.push('Click to open its rack.');
     return rows;
   }
@@ -1357,7 +1410,7 @@ function node(kind: NodeKind, box: Box, label: string, idx: number, extra: Parti
 }
 
 function link(kind: SLink['kind'], ax: number, ay: number, bx: number, by: number, sw: number, other: number, lit: boolean, serving = false): SLink {
-  return { kind, ax, ay, bx, by, sw, other, lit, serving, shown: 0, target: 0, spawn: Math.random(), weight: 1, elephant: false };
+  return { kind, ax, ay, bx, by, sw, other, lit, serving, shown: 0, target: 0, spawn: Math.random(), weight: 1, elephant: false, flap: false };
 }
 
 function frontArea(sc: Scene, w: number, h: number): Box {
@@ -1553,8 +1606,15 @@ function sceneLeafSpine(s: GameState, d: Derived, w: number, h: number, front: b
     if (!lf.lit) continue;
     const cell = Math.max(2.5, Math.min(8, lf.box.w / cols, avail / 8));
     const cells = Math.ceil(lf.gpus / group);
-    const servingCells = Math.round(cells * share);
-    const rl = roles(cells, servingCells, Math.round(servingCells * idleFrac), d.disagg);
+    // A drawn leaf can stand for several. Each real one has its own training and
+    // serving GPUs (the rack view agrees), unless the tiles are too coarse to show it.
+    const perLeaf = per / group >= 8 ? per / group : cells;
+    const rl: Role[] = [];
+    for (let k = 0; k < cells; k += perLeaf) {
+      const n = Math.min(perLeaf, cells - k);
+      const servingCells = Math.round(n * share);
+      rl.push(...roles(n, servingCells, Math.round(servingCells * idleFrac), d.disagg));
+    }
     const hasTrain = rl.some((r) => r === 'train');
     const hasServe = rl.some((r) => r !== 'train');
     const x0 = lf.box.x + (lf.box.w - cols * cell) / 2;

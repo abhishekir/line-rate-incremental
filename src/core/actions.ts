@@ -3,14 +3,16 @@
  * (no DOM, no wall clock, randomness only from the state's own PRNG).
  */
 import { K } from './constants';
-import { derive } from './derive';
+import { derive, healthy } from './derive';
 import { CAPABILITIES } from './defs/capabilities';
-import { designFx, designOffers, DESIGN_BY_ID } from './defs/designs';
-import { gateCaps, maxLinkTier, startAccel, startLinkTier } from './defs/generations';
+import { designFx, designOffers, DESIGN_BY_ID, maxOpticsTier } from './defs/designs';
+import { gateCapability, gateCaps, maxLinkTier, startAccel, startLinkTier } from './defs/generations';
+import { checkSeconds, incidentPool, incidentsPossible, INCIDENT_BY_ID, wrongFixSeconds, type CheckId, type IncidentKind } from './defs/incidents';
+import { researchBlocker, researched, RESEARCH_BY_ID } from './defs/research';
 import { PURCHASE_EFFECTS, UPGRADE_BY_ID, UPGRADES, type UpgradeDef } from './defs/upgrades';
 import { cutsPossible, gpuUnit } from './defs/scale';
 import { emit, type EventSink } from './events';
-import { geoCostBulk, geoMaxAffordable, lossAt } from './formulas';
+import { geoCostBulk, geoMaxAffordable, lossAt, tokensForLoss } from './formulas';
 import type { Num } from './num';
 import { N } from './num';
 import { nextRandom } from './rng';
@@ -89,6 +91,9 @@ export function buy(s: GameState, id: string, count = 1, events?: EventSink): nu
       emit(events, { type: 'stage', stage: s.fabric.stage });
       scheduleElephant(s, true);
       scheduleFailure(s, true);
+      // New switches, new faults: whatever was wrong went out with the old fabric.
+      s.incident = null;
+      scheduleIncident(s, true);
     }
     bought++;
   }
@@ -117,6 +122,7 @@ export function setServingShare(s: GameState, share: number): void {
  * leaves sets the answer. Null when the fabric is not the bottleneck.
  */
 export function fitServingShare(s: GameState, lo = 0.05, hi = 0.95): number | null {
+  s = healthy(s);
   const d = derive(s);
   if (s.caps < 1 || d.gpus <= 0 || d.bottleneck !== 'fabric') return null;
   const load = (x: number) => derive({ ...s, servingShare: x }).uFabric;
@@ -203,6 +209,96 @@ export function replaceSwitch(s: GameState, events?: EventSink, manual = true): 
   return true;
 }
 
+// ---------------- Incidents ----------------
+
+export function scheduleIncident(s: GameState, first: boolean): void {
+  if (!incidentsPossible(s)) {
+    s.nextIncidentAt = -1;
+    return;
+  }
+  const I = K.incident;
+  s.nextIncidentAt = s.time + (first ? I.firstDelay : I.minGap + nextRandom(s) * I.gapJitter);
+}
+
+/** Start reading one set of counters. One check at a time, and none while the crew is busy. */
+export function startCheck(s: GameState, id: CheckId): boolean {
+  const inc = s.incident;
+  if (!inc || inc.checking || inc.busy > 0 || inc.checks.includes(id)) return false;
+  inc.checking = { id, left: checkSeconds(s, id) };
+  return true;
+}
+
+/**
+ * Try a fix. The right one ends the incident and pays a bounty that shrinks
+ * with every wrong guess; a wrong one ties up the crew. The first time a kind
+ * is diagnosed on the first try pays a research point.
+ */
+export function applyFix(s: GameState, kind: IncidentKind, events?: EventSink): boolean {
+  const inc = s.incident;
+  if (!inc || inc.busy > 0 || inc.wrong.includes(kind) || !incidentPool(s).some((i) => i.id === kind)) return false;
+  if (kind !== inc.kind) {
+    inc.wrong.push(kind);
+    inc.busy = wrongFixSeconds(s);
+    inc.checking = null;
+    emit(events, { type: 'incidentWrong', fix: kind });
+    return false;
+  }
+  const B = K.incident.bountySeconds;
+  const seconds = B[Math.min(inc.wrong.length, B.length - 1)];
+  const bounty = N.mul(derive(healthy(s)).income, seconds);
+  s.money = N.add(s.money, bounty);
+  let research = 0;
+  s.stats.incidentsFixed++;
+  if (inc.wrong.length === 0) {
+    const seen = s.prestige.diagnosed[kind] ?? 0;
+    if (seen === 0) research = 1;
+    s.prestige.diagnosed = { ...s.prestige.diagnosed, [kind]: seen + 1 };
+    s.prestige.research.points += research;
+    if (researched(s, 'postmortems')) s.boost = K.research.postmortem.seconds;
+  }
+  endIncident(s);
+  emit(events, { type: 'incidentOver', kind, by: 'player', bounty: N.toNumber(bounty), research });
+  return true;
+}
+
+export function endIncident(s: GameState): void {
+  if (!s.incident) return;
+  s.lastIncident = INCIDENT_BY_ID[s.incident.kind].id;
+  s.incident = null;
+  scheduleIncident(s, false);
+}
+
+// ---------------- Research ----------------
+
+export function buyResearch(s: GameState, id: string, events?: EventSink): boolean {
+  if (researchBlocker(s, id) !== null) return false;
+  s.prestige.research.points -= RESEARCH_BY_ID[id].cost;
+  s.prestige.research.owned = { ...s.prestige.research.owned, [id]: true };
+  applyHeadStart(s);
+  emit(events, { type: 'research', id });
+  return true;
+}
+
+/** Research that sets how a build starts. Applied at each refresh, and to the build it is bought in. */
+function applyHeadStart(s: GameState): void {
+  if (researched(s, 'warmStart')) s.tokens = N.max(s.tokens, tokensForLoss(CAPABILITIES[K.research.warmCaps - 1].threshold));
+  if (researched(s, 'preplumbed'))
+    s.levels.optics = Math.max(level(s, 'optics'), Math.min(maxOpticsTier(s), startLinkTier(s.prestige.generation) + 1));
+}
+
+/** Tokens at each overtraining mark of this generation. */
+export function overtrainMarks(s: GameState): number[] {
+  const gate = N.toNumber(tokensForLoss(gateCapability(s.prestige.generation).threshold));
+  return K.research.overtrainAt.map((m) => gate * m);
+}
+
+/** Research points a refresh would pay right now. */
+export function researchGain(s: GameState): number {
+  if (!canPrestige(s)) return 0;
+  const t = N.toNumber(s.tokens);
+  return K.research.perRefresh + overtrainMarks(s).filter((m) => t >= m).length;
+}
+
 /** One-time upgrades owned at the last refresh that this build hasn't bought back yet. */
 export function rebuildPending(s: GameState): string[] {
   return Object.keys(s.prestige.blueprint).filter((id) => UPGRADE_BY_ID[id] && level(s, id) < s.prestige.blueprint[id]);
@@ -274,8 +370,9 @@ export function prestigeGain(s: GameState): number {
  * network is holding this build back.
  */
 export function refreshHardwareGain(s: GameState): number {
-  const before = derive(s);
+  const before = derive(healthy(s));
   const t = cloneState(s);
+  t.incident = null;
   t.prestige.generation += 1;
   t.levels.optics = maxLinkTier(t.prestige.generation);
   const after = derive(t);
@@ -297,6 +394,7 @@ export function prestige(s: GameState, events?: EventSink, designId?: string | n
   // null: the reference design (no twist), used by the balance sim.
   const design = designId === null ? null : designId && DESIGN_BY_ID[designId] ? designId : (offers[0]?.id ?? null);
   const mult = prestigeGain(s);
+  const points = researchGain(s);
   const gen = s.prestige.generation + 1;
   const fresh = initialState(s.rng);
   fresh.totalTime = s.totalTime;
@@ -321,9 +419,13 @@ export function prestige(s: GameState, events?: EventSink, designId?: string | n
     design,
     seed: s.prestige.seed,
     blueprint,
+    research: { points: s.prestige.research.points + points, owned: s.prestige.research.owned },
+    diagnosed: s.prestige.diagnosed,
   };
+  fresh.lastIncident = s.lastIncident;
   fresh.levels.optics = startLinkTier(gen);
   fresh.levels.accel = startAccel(gen);
+  applyHeadStart(fresh);
   fresh.revealed = s.revealed;
   fresh.toggles = s.toggles;
   fresh.stats = { ...s.stats, bestTokens: N.max(s.stats.bestTokens, s.tokens) };

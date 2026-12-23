@@ -10,7 +10,7 @@
  * the scale-up fabric is drawn to show where tensor-parallel traffic goes
  * instead, and its domain grows with the accelerator.
  */
-import { fmtCount, K, level, linkLabel, type Derived, type GameState } from '../core';
+import { faultNumbers, fmtCount, K, level, linkLabel, type Derived, type GameState, type IncidentKind } from '../core';
 import { fmt, pct } from './format';
 import { pill, roundRect, utilColor, type Box, type Rows } from './scaleView';
 import type { Theme } from './themes';
@@ -118,8 +118,30 @@ export function paintTile(ctx: CanvasRenderingContext2D, b: Box, role: Role, slo
   }
 }
 
-/** Tooltip rows for a GPU (or a tile of several). */
-export function gpuRows(s: GameState, d: Derived, role: Role, title: string, where: string, extra: Rows[number][] = []): Rows {
+/** Where the active incident sits in the part of the cluster on screen, and what its counters read. */
+export interface Fault {
+  kind: IncidentKind;
+  gpu: number;
+  plane: number;
+  n: ReturnType<typeof faultNumbers>;
+}
+
+export function faultAt(f: Fault | null, gpu: number, count: number): Fault | null {
+  return f && f.gpu >= gpu && f.gpu < gpu + count ? f : null;
+}
+
+/** Tooltip rows for a GPU (or a tile of several). `fault`: the active incident, if it is at this GPU. */
+export function gpuRows(s: GameState, d: Derived, role: Role, title: string, where: string, extra: Rows[number][] = [], fault: Fault | null = null): Rows {
+  // During an incident: the counters the checks read, for this GPU alone.
+  if (role === 'train' && s.incident)
+    return [
+      `${title} · training`,
+      ['Where', where],
+      ...extra,
+      ['Compute time', fault?.kind === 'straggler' ? `${fault.n.slower} the others` : 'same as the others'],
+      ['Pause frames sent', fault?.kind === 'pfc' ? `${fault.n.pauses}/s` : '0/s'],
+      ['Dropped at its port', fault?.kind === 'incast' ? fault.n.dropped : 'none'],
+    ];
   if (role === 'train') {
     const running = level(s, 'scheduler') > 0;
     return [
@@ -907,7 +929,7 @@ export class RackView {
     return null;
   }
 
-  describe(s: GameState, d: Derived, hit: RackHit): Rows | null {
+  describe(s: GameState, d: Derived, hit: RackHit, fault: Fault | null = null): Rows | null {
     const L = this.L;
     const r = this.info;
     const ld = this.loads;
@@ -970,7 +992,7 @@ export class RackView {
         const g = r.first + k.gpu;
         const title = k.count > 1 ? `GPUs ${g + 1}–${g + k.count}` : `GPU ${g + 1}`;
         if (!k.role) return [`${title} · empty slot`, ['Where', `${rack}, tray ${t.idx + 1}`], 'No GPU here yet.'];
-        return gpuRows(s, d, k.role, title, `${rack}, tray ${t.idx + 1}`, [['Leaf port', `leaf ${Math.floor(g / per) + 1}, port ${(g % per) + 1}`]]);
+        return gpuRows(s, d, k.role, title, `${rack}, tray ${t.idx + 1}`, [['Leaf port', `leaf ${Math.floor(g / per) + 1}, port ${(g % per) + 1}`]], faultAt(fault, g, k.count));
       }
       case 'switch': {
         const sw = L.switches[hit.i];
