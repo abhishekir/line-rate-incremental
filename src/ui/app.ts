@@ -98,6 +98,8 @@ const lossStr = (L: number) => L.toFixed(L < 1.9 ? 4 : 3);
 export class App {
   s: GameState;
   private d!: Derived;
+  /** The same cluster without its incident. */
+  private usual!: Derived;
   private last = performance.now();
   private lastUi = 0;
   private lastSave = Date.now();
@@ -657,6 +659,7 @@ export class App {
   private updateUi(now: number): void {
     const s = this.s;
     const d = this.d;
+    this.usual = s.incident ? derive(healthy(s)) : d;
     const E = this.el;
     const sched = level(s, 'scheduler') > 0;
 
@@ -800,7 +803,9 @@ export class App {
     }
     E.splitHint.className = cls;
     setText(E.splitHint, hint);
-    setHidden(E.fitBtn, !(d.bottleneck === 'fabric' && Math.abs(d.u - d.uOpt) > 0.08));
+    // Fits the cluster as it usually is, so an incident doesn't bring the button up.
+    const usual = this.usual;
+    setHidden(E.fitBtn, !(usual.bottleneck === 'fabric' && Math.abs(usual.u - usual.uOpt) > 0.08));
   }
 
   private updateCaps(s: GameState, d: Derived): void {
@@ -892,7 +897,7 @@ export class App {
     m('mUtil', d.nTrain > 0 ? pct(d.util) : '—', d.util, d.util > 0.95 ? '#39d98a' : d.util > 0.6 ? '#ffc857' : '#ff5d5d');
 
     // During an incident each meter also shows what it usually reads: which ones moved is the first clue.
-    const usual = s.incident ? derive(healthy(s)) : null;
+    const usual = s.incident ? this.usual : null;
     const was = (key: string, text: string) => {
       setHidden(E[key + 'Usual'], !usual);
       if (usual) setText(E[key + 'Usual'], `usually ${text}`);
@@ -1017,7 +1022,8 @@ export class App {
     const show = s.caps >= gateCaps(g) - 1 || g > 1;
     reveal(E.prestigeCard, show);
     if (!show) return;
-    const d = this.d;
+    // An incident is temporary: the case for a refresh is made on the cluster without it.
+    const d = this.usual;
     const gain = prestigeGain(s);
     const hw = d.nTrain > 0 ? refreshHardwareGain(s) : 1;
     const waiting = 1 - d.util;
@@ -1087,7 +1093,7 @@ export class App {
     const have = N.toNumber(s.tokens);
     const next = overtrainMarks(s).find((m) => m > have);
     if (next === undefined) return '';
-    const rate = N.toNumber(this.d.trainingRate);
+    const rate = N.toNumber(this.usual.trainingRate);
     return `Keep training for one more: ${fmt(next - have)} tokens to go${rate > 0 ? `, about ${duration((next - have) / rate)}` : ''}.`;
   }
 

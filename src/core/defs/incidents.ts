@@ -142,7 +142,9 @@ export function rollIncident(s: GameState): Incident {
   const kind = pool[Math.floor(nextRandom(s) * pool.length)].id;
   const per = K.fabric[Math.min(2, s.fabric.stage)].portsPerSwitch;
   const gpus = level(s, 'gpu');
-  const sw = Math.floor(nextRandom(s) * Math.ceil(gpus / per));
+  // Polarization overloads an uplink of a busy switch: one that is full, if any is.
+  const switches = kind === 'hash' ? Math.max(1, Math.floor(gpus / per)) : Math.ceil(gpus / per);
+  const sw = Math.floor(nextRandom(s) * switches);
   // Each switch fills with training GPUs first, serving GPUs after. Stay clear of the
   // border, or the autoscaler could turn the faulty GPU into a serving one meanwhile.
   const training = Math.max(1, Math.floor(Math.min(per, gpus - sw * per) * (1 - s.servingShare) * 0.7));
@@ -239,12 +241,12 @@ export function checkReading(s: GameState, inc: Incident, check: CheckId): strin
         return `${at.link}: 1 packet in ${f.packetsPerError} arrives corrupted, and the link went down ${f.linkDowns} times this minute.`;
       return f.noise ? `A few bit errors on ${at.link}, all repaired by error correction.` : 'Every link is clean.';
     case 'queues':
-      if (inc.kind === 'optic') return `Queues are short and nothing overflows, but ${f.resent} of packets are being sent twice.`;
+      if (inc.kind === 'optic') return `No queue is longer than usual, but ${f.resent} of packets are being sent twice.`;
       if (inc.kind === 'incast')
-        return `The port down to ${at.gpu} overflows at every sync: ${f.senders} senders at once, ${f.dropped} dropped. Uplink queues are normal.`;
+        return `The port down to ${at.gpu} overflows at every sync: ${f.senders} senders at once, ${f.dropped} dropped. Uplink queues are as usual.`;
       if (inc.kind === 'hash') return `One uplink queue on ${at.sw} overflows and drops. The queues next to it are empty.`;
       if (inc.kind === 'pfc') return `Queues around ${at.sw} are full to the brim, yet nothing drops.`;
-      return 'Queues are nearly empty, no drops.';
+      return 'Queues are shorter than usual.';
     case 'pause':
       if (inc.kind === 'pfc') return `${at.gpu} sends pause frames without a break: ${f.pauses} a second.`;
       if (inc.kind === 'incast') return `Short bursts from ${at.sw}, one at every sync, then none.`;
@@ -256,7 +258,7 @@ export function checkReading(s: GameState, inc: Incident, check: CheckId): strin
       if (inc.kind === 'optic') return 'Even on average, but one uplink keeps dropping to zero and coming back.';
       if (inc.kind === 'pfc') return 'Even, with next to nothing moving on any uplink.';
       if (inc.kind === 'straggler') return 'Even. Every uplink goes quiet for a long stretch of each step.';
-      return 'Even. No uplink is overloaded.';
+      return 'Even, and as busy as usual.';
     case 'steps':
       if (inc.kind === 'straggler') return `${at.gpu} needs ${f.slower} as long as the others to compute its part. The rest finish together, then wait.`;
       if (inc.kind === 'incast') return `Every GPU computes on time. The all-reduce then finishes late, last of all on ${at.gpu}.`;

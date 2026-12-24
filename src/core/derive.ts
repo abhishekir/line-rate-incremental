@@ -90,6 +90,8 @@ export interface Derived {
   uRun: number;
   uOpt: number;
   phi: number;
+  /** Part of the imbalance the active incident adds, all of it on one uplink. */
+  incidentImbalance: number;
   /** Fraction of offered network traffic delivered (1 when compute-bound). */
   delivered: number;
   /** Fraction of training GPU compute actually used. */
@@ -327,10 +329,12 @@ export function derive(s: GameState): Derived {
     const collapsed = delivered < floor;
     delivered = Math.max(floor, Math.min(delivered, d0 * (1 - hit)));
     netDelivered = incident.id === 'straggler' ? d0 : delivered;
-    // Show the queueing loss that goes with what is delivered.
+    // Show the queueing loss that goes with what is delivered. It always rises by at
+    // least the incident's hit: the meter going up is the clue.
     if (incident.queues && u > 0) {
       const shown = (delivered * u) / Math.min(uRun, 1);
-      phi = collapsed ? shown : Math.min(phi, shown);
+      const usualPhi = congestionFactor(admission ? Math.min(u0, uOpt) : u0, knee, ck);
+      phi = Math.min(collapsed ? shown : Math.min(phi, shown), usualPhi * (1 - hit));
     }
     uRun *= incident.traffic;
   }
@@ -398,6 +402,7 @@ export function derive(s: GameState): Derived {
     uOpt,
     phi,
     delivered,
+    incidentImbalance: stage >= 1 ? incidentImbalance : 0,
     util,
     throughput,
     trainingRate,

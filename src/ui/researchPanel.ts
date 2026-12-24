@@ -4,7 +4,7 @@ import { h } from './dom';
 
 export function researchTree(getState: () => GameState, act: (fn: (evs: GameEvent[]) => unknown) => void): HTMLElement {
   const root = h('div.research');
-  const draw = (focus?: string) => {
+  const draw = (bought?: string) => {
     const s = getState();
     const pts = s.prestige.research.points;
     root.replaceChildren(
@@ -15,7 +15,7 @@ export function researchTree(getState: () => GameState, act: (fn: (evs: GameEven
         ...BRANCHES.map((b) =>
           h(
             'div.research-branch',
-            {},
+            { tabindex: '-1', 'data-branch': b.id },
             h('h3', {}, b.name),
             ...RESEARCH.filter((r) => r.branch === b.id).map((r) => {
               const blk = researchBlocker(s, r.id);
@@ -29,7 +29,7 @@ export function researchTree(getState: () => GameState, act: (fn: (evs: GameEven
               );
               btn.onclick = () => {
                 act((evs) => buyResearch(getState(), r.id, evs));
-                draw(r.id);
+                draw(r.branch);
               };
               return btn;
             }),
@@ -42,8 +42,9 @@ export function researchTree(getState: () => GameState, act: (fn: (evs: GameEven
         'A refresh pays 1 point, and up to 3 more if you keep training past the gate. The first time you diagnose each kind of incident on the first try pays 1 too.',
       ),
     );
-    // Redrawing drops keyboard focus: put it on the next node that can be bought.
-    if (focus) root.querySelector<HTMLButtonElement>('.research-node:not(:disabled)')?.focus();
+    // Redrawing drops keyboard focus. Put it back on the branch, not on a node: a held
+    // Enter key would buy that one too, and research can't be refunded.
+    if (bought) root.querySelector<HTMLElement>(`[data-branch="${bought}"]`)?.focus();
   };
   draw();
   return root;

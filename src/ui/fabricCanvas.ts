@@ -409,6 +409,18 @@ export class FabricView {
     return !plane || sc.nodes[l.other].idx === Math.min(f.plane, planes - 1);
   }
 
+  /** What the incident does to the queues of this line card / leaf, when its uplinks don't show it. */
+  private faultQueue(s: GameState, nd: SNode): string | null {
+    const f = this.fault;
+    const per = K.fabric[Math.min(2, s.fabric.stage)].portsPerSwitch;
+    const sw = f ? Math.floor(f.gpu / per) : -1;
+    if (!f || sw < nd.idx || sw >= nd.idx + nd.count) return null;
+    const where = nd.count > 1 ? ` (${sw + 1})` : '';
+    if (f.kind === 'pfc') return `full, nothing drops${where}`;
+    if (f.kind === 'incast') return `port to GPU ${f.gpu + 1} overflows`;
+    return null;
+  }
+
   /** Advance the training step and work out how GPUs should look this frame. */
   private stepPhase(s: GameState, d: Derived, dt: number): void {
     const sched = level(s, 'scheduler') > 0;
@@ -573,22 +585,25 @@ export class FabricView {
     const activity = sched ? 1 : Math.max(this.clickPulse, this.manual);
     const throttle = d.u > 0 ? d.uRun / d.u : 1;
     const e = s.elephant;
-    const hBase = Math.max(0, d.imbalance - (e ? e.strength : 0));
+    // Polarization piles onto one uplink at the faulty switch. Everywhere else, other pods included, the spread is as usual.
+    const polarized = this.fault?.kind === 'hash';
+    const hBase = Math.max(0, d.imbalance - (e ? e.strength : 0) - d.incidentImbalance);
     const n = sc.lit.length;
     const z = sc.lit.map((li) => hash01(s.fabric.hashSeed, li));
     const zMean = z.reduce((a, b) => a + b, 0) / Math.max(1, n);
     const zMax = Math.max(...z, zMean + 1e-6);
     // The hottest link carries (1 + imbalance) × the mean, as in the sim: the
-    // elephant's link if there is one, else the unluckiest hash. The others
+    // elephant's or the incident's link if there is one, else the unluckiest hash. The others
     // share what is left, so the mean stays 1.
     const per = (k: number) => {
       const nd = sc.nodes[sc.links[sc.lit[k]].sw];
       return nd.gpus / Math.max(1, nd.count);
     };
     const fullest = Math.max(0, ...sc.lit.map((_, k) => per(k)));
-    const cand = sc.lit.map((_, k) => k).filter((k) => per(k) >= fullest - 1e-9);
+    const at = polarized ? sc.lit.map((_, k) => k).filter((k) => this.atFault(s, sc, sc.links[sc.lit[k]], false)) : [];
+    const cand = at.length ? at : sc.lit.map((_, k) => k).filter((k) => per(k) >= fullest - 1e-9);
     const hotK = !cand.length ? -1 : e ? cand[e.link % cand.length] : cand.reduce((b, k) => (z[k] > z[b] ? k : b), cand[0]);
-    const hot = 1 + d.imbalance;
+    const hot = 1 + d.imbalance - (polarized ? 0 : d.incidentImbalance);
     const raw = z.map((v, k) => (k === hotK ? 0 : Math.max(0.05, 1 + (hBase * (v - zMean)) / (zMax - zMean))));
     const rawSum = raw.reduce((a, b) => a + b, 0);
     const scale = rawSum > 0 ? Math.max(0, n - hot) / rawSum : 0;
@@ -1317,7 +1332,7 @@ export class FabricView {
             ['Uplinks', `${d.uplinksPerSwitch} × ${speed} (${perLink} to each ${modName})`],
             ['Oversubscription', ratio(d.oversub)],
             ['Uplink load', `avg ${pct(avg)} · hottest ${pct(hot)}`],
-            ['Queues', hot > d.knee ? (hot > 1 ? 'overflowing: drops' : 'building') : 'short'],
+            ['Queues', this.faultQueue(s, nd) ?? (hot > d.knee ? (hot > 1 ? 'overflowing: drops' : 'building') : 'short')],
           ];
         }
         case 'fm':
