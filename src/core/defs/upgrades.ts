@@ -6,6 +6,7 @@ import type { GameState } from '../state';
 import { level } from '../state';
 import { designFx, maxOpticsTier } from './designs';
 import { accelName, maxAccel, tierLabel } from './generations';
+import { researched } from './research';
 import { gpuUnit, maxStage, stageCaps, STAGES, UPPER_LAYERS, upperModules } from './scale';
 
 export type Category = 'compute' | 'fabric' | 'efficiency' | 'serving' | 'automation';
@@ -108,8 +109,8 @@ function repeat(
 }
 
 const stageIs = (st: number) => (s: GameState) => s.fabric.stage === st;
-/** Switches and ports: merchant silicon makes them cheap. */
-const switchCost = (s: GameState) => designFx(s).fabricCostMult ?? 1;
+/** Switches and ports: merchant silicon and structured cabling make them cheap. */
+const switchCost = (s: GameState) => (designFx(s).fabricCostMult ?? 1) * (researched(s, 'cabling') ? K.research.cabling : 1);
 const opticsCost = (s: GameState) => switchCost(s) * (designFx(s).opticsCostMult ?? 1);
 
 /** GPU ports plus the lit uplinks at every switching level. */

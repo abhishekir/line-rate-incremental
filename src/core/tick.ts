@@ -1,8 +1,9 @@
-import { buy, failuresPossible, rebalance, replaceSwitch, scheduleElephant, scheduleFailure, splitElephant } from './actions';
+import { buy, endIncident, failuresPossible, rebalance, replaceSwitch, scheduleElephant, scheduleFailure, scheduleIncident, splitElephant } from './actions';
 import { designFx } from './defs/designs';
+import { incidentsPossible, rollIncident } from './defs/incidents';
 import { cutsPossible, gpuUnit, layerItem, portItem, topLevel, upperModules } from './defs/scale';
 import { K } from './constants';
-import { derive } from './derive';
+import { derive, healthy } from './derive';
 import { UPGRADE_BY_ID } from './defs/upgrades';
 import { emit, type EventSink } from './events';
 import { N } from './num';
@@ -58,12 +59,15 @@ function substep(s: GameState, dt: number, events?: EventSink): void {
   // --- Elephant flows, switch failures ---
   updateElephant(s, dt, events);
   updateFailure(s, dt, events);
+  updateIncident(s, dt, events);
 
   // --- Launch hype decays ---
   if (s.hype > 0) {
     s.hype *= Math.exp(-dt / K.serving.hype.tau);
     if (s.hype < 1e-4) s.hype = 0;
   }
+
+  s.boost = Math.max(0, s.boost - dt);
 
   // --- Autoscaler: move GPUs between training and serving to track demand ---
   if (level(s, 'autoscaler') > 0 && s.toggles.autoscaler && s.caps >= 1) {
@@ -106,7 +110,7 @@ function updateFailure(s: GameState, dt: number, events?: EventSink): void {
   }
   if (!failuresPossible(s)) return;
   if (s.nextFailureAt < 0) scheduleFailure(s, true);
-  if (s.time < s.nextFailureAt) return;
+  if (s.time < s.nextFailureAt || s.incident) return;
   // Which layers can fail: spines (co-packaged optics lasers), long-haul and subsea (cuts).
   const levels: number[] = [];
   if (designFx(s).failures && s.fabric.modules >= 2) levels.push(1);
@@ -117,6 +121,38 @@ function updateFailure(s: GameState, dt: number, events?: EventSink): void {
   const module = Math.floor(nextRandom(s) * n);
   s.failure = { module, level: L, remaining: L === 1 ? K.failure.duration : K.failure.cutDuration };
   emit(events, { type: 'switchFailed', module, level: L });
+}
+
+/** Count down checks and wrong fixes, let on-call find it in the end, and start the next one. */
+function updateIncident(s: GameState, dt: number, events?: EventSink): void {
+  const inc = s.incident;
+  if (inc) {
+    inc.age += dt;
+    inc.busy = Math.max(0, inc.busy - dt);
+    if (inc.checking) {
+      inc.checking.left -= dt;
+      if (inc.checking.left <= 0) {
+        const check = inc.checking.id;
+        inc.checks.push(check);
+        inc.checking = null;
+        emit(events, { type: 'incidentCheck', check });
+      }
+    }
+    inc.remaining -= dt;
+    if (inc.remaining <= 0) {
+      const kind = inc.kind;
+      s.stats.incidentsMissed++;
+      endIncident(s);
+      emit(events, { type: 'incidentOver', kind, by: 'oncall', bounty: 0, research: 0 });
+    }
+    return;
+  }
+  if (!incidentsPossible(s)) return;
+  if (s.nextIncidentAt < 0) scheduleIncident(s, true);
+  // One mystery at a time: wait for an elephant flow or a dark switch to clear first.
+  if (s.time < s.nextIncidentAt || s.elephant || s.failure || s.servingShare >= 1 || level(s, 'scheduler') === 0) return;
+  s.incident = rollIncident(s);
+  emit(events, { type: 'incident' });
 }
 
 function updateElephant(s: GameState, dt: number, events?: EventSink): void {
@@ -142,7 +178,7 @@ function updateElephant(s: GameState, dt: number, events?: EventSink): void {
       emit(events, { type: 'elephantExpired' });
       scheduleElephant(s, false);
     }
-  } else if (s.time >= s.nextElephantAt) {
+  } else if (s.time >= s.nextElephantAt && !s.incident) {
     const mitigation = K.elephantMitigation[level(s, 'hashing')];
     s.elephant = {
       strength: K.elephant.strength * (1 - mitigation),
@@ -157,14 +193,15 @@ function updateElephant(s: GameState, dt: number, events?: EventSink): void {
 /**
  * Set the serving share to meet demand with a little headroom, within the
  * serving budget. Disaggregated serving slows when the fabric is congested,
- * so iterate a few times.
+ * so iterate a few times. It looks past an incident: chasing slowed serving would
+ * take GPUs from training, which is already losing the most.
  */
 export function autoscale(s: GameState): void {
   const cap = Math.min(1, Math.max(0, s.servingMax));
   let x = s.servingShare;
   for (let i = 0; i < 4; i++) {
     s.servingShare = x;
-    const d = derive(s);
+    const d = derive(healthy(s));
     x = Math.min(cap, Math.max(0, d.shareNeeded * K.serving.autoscaleHeadroom));
   }
   // Four significant digits, not 0.1% steps: a huge cluster can need 0.01% of its GPUs.
@@ -177,7 +214,8 @@ export function runOpsAgent(s: GameState, events?: EventSink): void {
   const cheap = (id: string) => N.gte(N.mul(s.money, 0.5), UPGRADE_BY_ID[id].cost(s));
   if (s.fabric.ports - level(s, 'gpu') <= 2 * gpuUnit(s) && cheap(portId)) buy(s, portId, 1, events);
   if (s.fabric.stage >= 1) {
-    const d = derive(s);
+    // Buying switches doesn't fix an incident, so it looks past one.
+    const d = derive(healthy(s));
     // Add a plane at whichever layer runs hottest.
     const upId = d.hotLevel > 0 ? layerItem(s, d.hotLevel) : '';
     if (upId && d.bottleneck === 'fabric' && d.u > d.uOpt * 0.95 && cheap(upId)) buy(s, upId, 1, events);

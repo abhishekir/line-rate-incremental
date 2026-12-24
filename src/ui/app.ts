@@ -1,5 +1,13 @@
 import {
   buy,
+  healthy,
+  INCIDENT_BY_ID,
+  overtrainMarks,
+  RESEARCH,
+  RESEARCH_BY_ID,
+  researchBlocker,
+  researchGain,
+  type IncidentKind,
   CAPABILITIES,
   canPrestige,
   canRebalance,
@@ -65,6 +73,8 @@ import {
   TOPOLOGY,
 } from '../core';
 import { h, reveal, setHidden, setText } from './dom';
+import { IncidentPanel } from './incidentPanel';
+import { researchTree } from './researchPanel';
 import { FabricView, utilColor } from './fabricCanvas';
 import { duration, fmt, money, pct } from './format';
 import { drawLossChart, setChartTheme } from './lossChart';
@@ -88,6 +98,8 @@ const lossStr = (L: number) => L.toFixed(L < 1.9 ? 4 : 3);
 export class App {
   s: GameState;
   private d!: Derived;
+  /** The same cluster without its incident. */
+  private usual!: Derived;
   private last = performance.now();
   private lastUi = 0;
   private lastSave = Date.now();
@@ -100,6 +112,9 @@ export class App {
   private themeGen = -1;
   private fabric!: FabricView;
   private shop!: Shop;
+  private incidents!: IncidentPanel;
+  /** From generation 2 the bottleneck note keeps the fix to itself until asked. */
+  private hintUntil = 0;
   private el: Record<string, HTMLElement> = {};
   private logList!: HTMLElement;
   private toasts!: HTMLElement;
@@ -393,6 +408,23 @@ export class App {
         case 'switchReplaced':
           this.log(e.manual ? 'good' : 'warn', e.manual ? 'Failed switch replaced.' : 'The vendor swapped the failed switch.');
           break;
+        case 'incident':
+          this.toast('warn', 'Training slowed down', 'Something in the cluster is wrong. Read the meters under the fabric and find out what.', '', 6000);
+          this.log('warn', 'Incident: training slowed down, cause unknown.');
+          break;
+        case 'incidentWrong':
+          this.log('warn', `${INCIDENT_BY_ID[e.fix as IncidentKind].fix}: that wasn't it.`);
+          break;
+        case 'incidentOver': {
+          const def = INCIDENT_BY_ID[e.kind as IncidentKind];
+          this.incidents.postmortem(def.id, e.by, e.bounty, e.research, performance.now());
+          const paid = [e.bounty > 0 ? `Bounty: ${money(e.bounty)}.` : '', e.research ? `+${e.research} research point.` : ''].filter(Boolean).join(' ');
+          this.log(e.by === 'player' ? 'good' : 'warn', e.by === 'player' ? `Fixed: ${def.name.toLowerCase()}. ${paid}` : `On-call found it: ${def.name.toLowerCase()}.`);
+          break;
+        }
+        case 'research':
+          this.log('good', `Research: ${RESEARCH_BY_ID[e.id].name}. ${RESEARCH_BY_ID[e.id].effect}`);
+          break;
         case 'rebuild':
           this.log('info', `Rebuilt ${e.count} upgrade${e.count === 1 ? '' : 's'} from last generation.`);
           break;
@@ -471,6 +503,7 @@ export class App {
       ),
       (E.prestigeCta = h('button.btn.primary.hidden', { onclick: () => this.confirmPrestige(), title: 'Refresh: tape out the next switch ASIC' })),
       E.saveInd,
+      (E.researchBtn = h('button.icon-btn.hidden', { onclick: () => this.showResearch(), title: 'Permanent research' })),
       h('button.icon-btn', { onclick: () => this.showSettings(), title: 'Save, export, import, reset progress' }, '⚙ Menu'),
     );
 
@@ -548,6 +581,7 @@ export class App {
     );
 
     E.prestigeCard = h('section.card.prestige-card.hidden');
+    E.overtrain = h('div.overtrain.hidden', {}, (E.pips = h('div.pips')), (E.overtrainText = h('div')));
 
     const colModel = h('div.col.col-model', {}, modelCard, capsCard, E.servingCard, E.prestigeCard);
 
@@ -559,7 +593,7 @@ export class App {
       const bar = h('div');
       E[key] = v;
       E[key + 'Bar'] = bar;
-      return h('div.meter', {}, h('div.k', {}, label), v, h('div.bar', {}, bar));
+      return h('div.meter', {}, h('div.k', {}, label), v, h('div.bar', {}, bar), (E[key + 'Usual'] = h('div.usual.hidden')));
     };
     E.rebalanceBtn = h('button.btn.primary.hidden', { onclick: () => this.doRebalance(), title: 'Re-hash ECMP flows (R)' }, 'Rebalance ECMP');
     E.elephant = h('span.elephant-alert.hidden');
@@ -569,6 +603,10 @@ export class App {
       '',
     );
     E.toggles = h('span', { style: 'display:flex;gap:14px;flex-wrap:wrap' });
+    this.incidents = new IncidentPanel(
+      () => this.s,
+      (fn) => this.act(fn),
+    );
     const fabricCard = h(
       'section.card',
       {},
@@ -582,7 +620,8 @@ export class App {
         meter('mCong', 'Congestion loss'),
         meter('mUtil', 'GPU utilization'),
       ),
-      (E.bottleneck = h('div.bottleneck-note')),
+      this.incidents.root,
+      (E.bottleneck = h('div.bottleneck-note', {}, (E.note = h('span')), (E.hintBtn = h('button.link-btn.hidden', { type: 'button', onclick: () => (this.hintUntil = performance.now() + 20_000) }, 'What would fix it?')))),
       h('div.fabric-actions', {}, E.rebalanceBtn, E.elephant, E.failure, E.toggles),
     );
     this.logList = h('ul.log');
@@ -620,6 +659,7 @@ export class App {
   private updateUi(now: number): void {
     const s = this.s;
     const d = this.d;
+    this.usual = s.incident ? derive(healthy(s)) : d;
     const E = this.el;
     const sched = level(s, 'scheduler') > 0;
 
@@ -648,7 +688,7 @@ export class App {
     setHidden(E.trainBtn, sched);
     reveal(E.sched, sched);
     setText(E.trainSub, `+${fmt(N.mul(d.throughput, K.clickSeconds))} tokens per step · Space`);
-    setText(E.schedText, `Scheduler running · ${fmt(d.throughput)} tokens/s`);
+    setText(E.schedText, `Scheduler running · ${fmt(d.throughput)} tokens/s${s.boost > 0 ? ` · ×${K.research.postmortem.boost} for ${Math.ceil(s.boost)}s` : ''}`);
     setText(E.lossAside, `L = ${lossStr(d.loss)}`);
     drawLossChart(E.lossCanvas as HTMLCanvasElement, s);
 
@@ -658,8 +698,9 @@ export class App {
     reveal(E.servingCard, d.servingUnlocked);
     if (d.servingUnlocked) this.updateSplit(s, d, sched);
 
-    this.updateFabricPanel(s, d);
+    this.updateFabricPanel(s, d, now);
     this.updatePrestige(s);
+    this.updateResearch(s);
     this.shop.update(now);
     setText(E.shopAside, `${fmt(d.gpus)} GPUs`);
     // Rebuild: refreshed a few times a second; the plan simulates purchases.
@@ -679,16 +720,19 @@ export class App {
     reveal(E.sliderMark, auto);
     if (auto) E.sliderMark.style.left = `${(s.servingShare * 100).toFixed(1)}%`;
     // The autoscaler serves only what demand needs, never more than the budget: say which limit it is at.
-    const need = d.shareNeeded * K.serving.autoscaleHeadroom;
+    const { shareNeeded } = this.usual;
+    const need = shareNeeded * K.serving.autoscaleHeadroom;
     const atBudget = need >= s.servingMax - 0.005;
-    const needText = d.shareNeeded >= 1 ? 'more than every GPU' : `${pct(need)} of GPUs`;
+    const needText = shareNeeded >= 1 ? 'more than every GPU' : `${pct(need)} of GPUs`;
     setText(
       E.sliderLabel,
       !auto
         ? `Serving ${pct(s.servingShare)} of GPUs`
         : atBudget
           ? `Serving budget ${pct(s.servingMax)} · autoscaler using all of it: demand needs ${needText}`
-          : `Serving budget ${pct(s.servingMax)} · autoscaler using ${pct(s.servingShare)}: all demand met, the rest train`,
+          : s.incident && d.servingUnmet > 0.005
+            ? `Serving budget ${pct(s.servingMax)} · autoscaler holding at ${pct(s.servingShare)} until the incident is over`
+            : `Serving budget ${pct(s.servingMax)} · autoscaler using ${pct(s.servingShare)}: all demand met, the rest train`,
     );
     // Time of day: clock, phase and where we are on the demand curve.
     const hr = d.hour;
@@ -744,7 +788,11 @@ export class App {
     const idleTrain = d.nTrain * (1 - d.util);
     let hint = 'Serving earns money now; training earns capabilities (and better prices) later.';
     let cls = 'hint';
-    if (d.util < 0.9 && d.nTrain > 0) {
+    if (s.incident && d.nTrain > 0) {
+      // Whatever it is, more or fewer serving GPUs won't fix it.
+      cls = 'hint bad';
+      hint = `Something is holding training back: ~${fmt(idleTrain)} GPUs' worth of compute sits idle. See the incident under the fabric.`;
+    } else if (d.util < 0.9 && d.nTrain > 0) {
       cls = 'hint ' + (d.util < 0.6 ? 'bad' : 'warn');
       hint = `Training is network-bound: ~${fmt(idleTrain)} GPUs' worth of compute sits idle. ${
         d.disagg ? 'Serving GPUs ship KV cache over the same fabric.' : 'Serving GPUs barely touch the training fabric.'
@@ -758,7 +806,9 @@ export class App {
     }
     E.splitHint.className = cls;
     setText(E.splitHint, hint);
-    setHidden(E.fitBtn, !(d.bottleneck === 'fabric' && Math.abs(d.u - d.uOpt) > 0.08));
+    // Fits the cluster as it usually is, so an incident doesn't bring the button up.
+    const usual = this.usual;
+    setHidden(E.fitBtn, !(usual.bottleneck === 'fabric' && Math.abs(usual.u - usual.uOpt) > 0.08));
   }
 
   private updateCaps(s: GameState, d: Derived): void {
@@ -829,7 +879,7 @@ export class App {
     this.updateCaps(this.s, this.d);
   }
 
-  private updateFabricPanel(s: GameState, d: Derived): void {
+  private updateFabricPanel(s: GameState, d: Derived, now: number): void {
     const E = this.el;
     const stage = s.fabric.stage;
     setText(
@@ -849,10 +899,25 @@ export class App {
     m('mCong', pct(cong, 1), cong * 2, cong > 0.2 ? '#ff5d5d' : cong > 0.02 ? '#ffc857' : '#39d98a');
     m('mUtil', d.nTrain > 0 ? pct(d.util) : '—', d.util, d.util > 0.95 ? '#39d98a' : d.util > 0.6 ? '#ffc857' : '#ff5d5d');
 
+    // During an incident each meter also shows what it usually reads: which ones moved is the first clue.
+    const usual = s.incident ? this.usual : null;
+    const was = (key: string, text: string) => {
+      setHidden(E[key + 'Usual'], !usual);
+      if (usual) setText(E[key + 'Usual'], `usually ${text}`);
+    };
+    was('mHot', usual ? pct(usual.uRun) : '');
+    was('mImb', usual ? `+${pct(usual.imbalance)}` : '');
+    was('mCong', usual ? pct(1 - usual.phi, 1) : '');
+    was('mUtil', usual ? pct(usual.util) : '');
+    this.incidents.update(d, usual, now);
+    setHidden(E.bottleneck, !!usual);
+
     let note = '';
+    // Generation 1 names the fix. After that the note gives the symptom, and the fix only if asked.
+    const tell = s.prestige.generation === 1 || now < this.hintUntil;
     const priced = (id: string) => {
       const def = UPGRADE_BY_ID[id];
-      if (!def.unlocked(s) || level(s, id) >= def.max(s)) return '';
+      if (!tell || !def.unlocked(s) || level(s, id) >= def.max(s)) return '';
       return `${def.name(s)} (${money(def.cost(s))})`;
     };
     const sw = stage === 1 ? 'line card' : 'leaf';
@@ -864,14 +929,14 @@ export class App {
       note =
         `Network-bound at the GPU ports: each ${linkLabel(d.linkSpeed)} link is ${pct(d.uPort)} loaded. ` +
         (fix ? `${fix} would fix it; ` : '') +
-        'gradient bucketing and compression help too.';
+        (tell ? `${fix ? 'g' : 'G'}radient bucketing and compression help too.` : '');
     } else if (d.hotLevel <= 1) {
       const fix = priced(layerItem(s, 1));
       note =
         `Network-bound in the fabric: the fullest ${sw}'s ${d.uplinksPerSwitch} uplinks are ${pct(d.uFabric)} loaded ` +
         `(${ratio(d.oversub)} oversubscribed, hottest ECMP link +${pct(d.imbalance)}). ` +
         (fix ? `Add a ${fix}, ` : '') +
-        'rebalance, or move GPUs to serving.';
+        (tell ? (fix ? 'rebalance, or move GPUs to serving.' : 'Rebalance, or move GPUs to serving.') : '');
     } else {
       // An upper layer: pods → super-spines, buildings → campus core, …
       const L = d.layers.find((l) => l.level === d.hotLevel)!;
@@ -881,8 +946,7 @@ export class App {
       note =
         `Network-bound between ${plural(child)}: each ${child}'s ${fmtCount(L.uplinks)} uplinks to the ${plural(layerModuleName(s, L.level))} are ${pct(L.u)} loaded ` +
         `(${ratio(L.oversub)} oversubscribed; ${pct(L.cross)} of its traffic leaves it). ` +
-        (fix ? `Add a ${fix}` : 'Every plane is installed') +
-        (relief ? `, or cut the traffic: ${relief}.` : '.');
+        (tell ? (fix ? `Add a ${fix}` : 'Every plane is installed') + (relief ? `, or cut the traffic: ${relief}.` : '.') : '');
     }
     // What the next fabric stage needs.
     if (stage >= 2 && stage < maxStage(s.prestige.generation)) {
@@ -894,7 +958,8 @@ export class App {
       note += ` Next fabric stage, ${TOPOLOGY[stage].name}, comes with generation ${stageGen(stage + 1)}.`;
     }
     if (level(s, 'admission') > 0 && s.toggles.admission && d.u > d.uOpt) note += ' Admission control is holding offered load at the optimum.';
-    setText(E.bottleneck, note);
+    setText(E.note, note);
+    setHidden(E.hintBtn, tell || d.nTrain <= 0 || d.bottleneck === 'compute');
 
     reveal(E.rebalanceBtn, stage >= 1);
     const btn = E.rebalanceBtn as HTMLButtonElement;
@@ -954,12 +1019,14 @@ export class App {
     const ready = canPrestige(s);
     const nextName = generationName(g + 1);
     reveal(E.prestigeCta, ready);
-    if (ready) setText(E.prestigeCta, `Tape out ${nextName} · ×${fmt(prestigeGain(s))}`);
+    if (ready) setText(E.prestigeCta, `Tape out ${nextName} · ×${fmt(prestigeGain(s))} · +${researchGain(s)} pt${researchGain(s) === 1 ? '' : 's'}`);
+    this.updateOvertrain(s, ready);
     const gate = gateCapability(g);
     const show = s.caps >= gateCaps(g) - 1 || g > 1;
     reveal(E.prestigeCard, show);
     if (!show) return;
-    const d = this.d;
+    // An incident is temporary: the case for a refresh is made on the cluster without it.
+    const d = this.usual;
     const gain = prestigeGain(s);
     const hw = d.nTrain > 0 ? refreshHardwareGain(s) : 1;
     const waiting = 1 - d.util;
@@ -989,6 +1056,7 @@ export class App {
       h('h2', {}, 'Next switch ASIC', h('span.aside', {}, `Gen ${g} → ${g + 1}`)),
       h('div', {}, h('span.next-name', {}, `${nextName}`), ` · ${generationSummary(g + 1)}`),
       why,
+      E.overtrain,
       ready
         ? h('div.big', {}, `×${fmt(s.prestige.multiplier)} → ×${fmt(gain)}`)
         : h('div.hint', {}, `Reach ${gate.name} (L ≤ ${gate.threshold}) to tape out ${nextName}.`),
@@ -1003,11 +1071,54 @@ export class App {
         ),
         h('li', {}, `Designs on offer: ${designOffers(s).map((o) => o.name).join(', ')}. You pick one when you tape out.`),
         h('li', {}, `Builds start at ${tierLabel(startLinkTier(g + 1))} with ${accelName(maxAccel(g))}s; the next refresh needs ${gateCapability(g + 1).name}${gateCaps(g + 1) === gateCaps(g) ? ' again (the end of the tree)' : ''}.`),
-        h('li', {}, 'Keeps: algorithmic efficiency, scheduler firmware, everything you discovered'),
+        h('li', {}, 'Keeps: algorithmic efficiency, research, scheduler firmware, everything you discovered'),
         h('li', {}, 'Resets: GPUs, fabric, money, tokens, upgrades, capabilities'),
       ),
       h('button.btn.primary', { disabled: !ready, onclick: () => this.confirmPrestige() }, ready ? `Tape out ${nextName}` : 'Locked'),
     );
+  }
+
+  /** What a refresh pays in research now, and what staying longer would add. */
+  private updateOvertrain(s: GameState, ready: boolean): void {
+    const E = this.el;
+    setHidden(E.overtrain, !ready);
+    if (!ready) return;
+    const now = researchGain(s);
+    const marks = overtrainMarks(s);
+    const most = K.research.perRefresh + marks.length;
+    if (E.pips.childElementCount !== most) E.pips.replaceChildren(...Array.from({ length: most }, () => h('i')));
+    [...E.pips.children].forEach((p, i) => p.classList.toggle('on', i < now));
+    setText(E.overtrainText, `Refreshing now pays ${points(now)}. ${this.nextMark(s) || 'That is the most one generation pays.'}`);
+  }
+
+  /** "Keep training for one more: 210M tokens to go, about 5m 10s." Empty at the last mark. */
+  private nextMark(s: GameState): string {
+    const have = N.toNumber(s.tokens);
+    const next = overtrainMarks(s).find((m) => m > have);
+    if (next === undefined) return '';
+    const rate = N.toNumber(this.usual.trainingRate);
+    return `Keep training for one more: ${fmt(next - have)} tokens to go${rate > 0 ? `, about ${duration((next - have) / rate)}` : ''}.`;
+  }
+
+  private updateResearch(s: GameState): void {
+    const E = this.el;
+    const { points: have, owned } = s.prestige.research;
+    const ownedN = Object.keys(owned).length;
+    reveal(E.researchBtn, have > 0 || ownedN > 0 || s.prestige.generation > 1);
+    setText(E.researchBtn, have > 0 ? `Research · ${have}` : 'Research');
+    E.researchBtn.classList.toggle('attn', RESEARCH.some((r) => researchBlocker(s, r.id) === null));
+  }
+
+  private showResearch(): void {
+    const m = this.modal(
+      'Research',
+      researchTree(
+        () => this.s,
+        (fn) => this.act(fn),
+      ),
+      h('div.row', {}, h('button.btn', { onclick: () => m.close() }, 'Close')),
+    );
+    m.box.classList.add('wide');
   }
 
   /** The generation popover: this generation in detail, then the ones before it. */
@@ -1075,6 +1186,7 @@ export class App {
 
   private confirmPrestige(): void {
     const gain = prestigeGain(this.s);
+    const pays = researchGain(this.s);
     const next = this.s.prestige.generation + 1;
     const offers = designOffers(this.s);
     let chosen: AsicDesign | null = null;
@@ -1110,12 +1222,13 @@ export class App {
     const m = this.modal(
       `Tape out ${generationName(next)}?`,
       h('p', {}, generationSummary(next)),
+      h('p.msg', {}, h('b', {}, `Pays ${points(pays)} of research.`), ` ${this.nextMark(this.s)}`),
       h('h3.design-h', {}, 'Choose the die. Each design bends the rules for one generation.'),
       h('div.design-grid', {}, ...cards),
       h(
         'p.msg',
         {},
-        `Your build resets: GPUs, fabric, money and the model. You keep ×${fmt(gain)} algorithmic efficiency, the scheduler and everything you discovered. ` +
+        `Your build resets: GPUs, fabric, money and the model. You keep ×${fmt(gain)} algorithmic efficiency, your research, the scheduler and everything you discovered. ` +
           `To refresh again you'll need ${gateCapability(next).name}.`,
       ),
       h('div.row', {}, go, h('button.btn', { onclick: () => m.close() }, 'Not yet')),
@@ -1196,7 +1309,7 @@ export class App {
       h(
         'p.msg',
         {},
-        `Generation ${g} · ${generationName(g)}, ×${fmt(s.prestige.multiplier)} algorithmic efficiency, ${s.caps} capabilities this build ` +
+        `Generation ${g} · ${generationName(g)}, ×${fmt(s.prestige.multiplier)} algorithmic efficiency, ${Object.keys(s.prestige.research.owned).length} research projects, ${s.caps} capabilities this build ` +
           `and the records of ${s.prestige.history.length} earlier generation${s.prestige.history.length === 1 ? '' : 's'} will be erased. This can't be undone.`,
       ),
       h(
@@ -1233,6 +1346,7 @@ export class App {
     ];
     if (sum.capabilities.length) rows.push(['Capabilities', sum.capabilities.map((i) => CAPABILITIES[i].name).join(', ')]);
     if (sum.elephants) rows.push(['Elephant flows', String(sum.elephants)]);
+    if (sum.incidents) rows.push(['Incidents', `${sum.incidents}, found by on-call`]);
     if (sum.purchases) rows.push(['Ops agent purchases', String(sum.purchases)]);
     if (level(this.s, 'scheduler') === 0) rows.push(['Note', 'No scheduler: training only runs while you click.']);
     const m = this.modal(
@@ -1273,6 +1387,11 @@ const STAGE_MESSAGES: Record<number, string> = {
   6: 'Continent online: regions on long-haul fiber routes. Fiber gets cut: splice it fast, or buy diverse paths.',
   7: 'Planet online: continents on subsea cables. A laser relay constellation adds a path over every ocean.',
 };
+
+/** "1 point", "3 points". */
+function points(n: number): string {
+  return `${n} point${n === 1 ? '' : 's'}`;
+}
 
 function plural(x: string): string {
   return x.endsWith('s') ? `${x}es` : `${x}s`;

@@ -11,7 +11,13 @@ export type GameEvent =
   | { type: 'prestige'; generation: number; multiplier: number; design: string | null }
   | { type: 'switchFailed'; module: number; level: number }
   | { type: 'switchReplaced'; manual: boolean }
-  | { type: 'rebuild'; count: number };
+  | { type: 'rebuild'; count: number }
+  | { type: 'incident' }
+  | { type: 'incidentCheck'; check: string }
+  | { type: 'incidentWrong'; fix: string }
+  /** `kind` is over: diagnosed by the player, or found by on-call. */
+  | { type: 'incidentOver'; kind: string; by: 'player' | 'oncall'; bounty: number; research: number }
+  | { type: 'research'; id: string };
 
 export type EventSink = GameEvent[] | undefined;
 

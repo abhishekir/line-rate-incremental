@@ -15,6 +15,8 @@ export interface OfflineSummary {
   lossBefore: number;
   capabilities: number[];
   elephants: number;
+  /** Incidents on-call had to find. */
+  incidents: number;
   purchases: number;
 }
 
@@ -34,6 +36,7 @@ export function simulateOffline(
   const events: GameEvent[] = [];
   const capabilities: number[] = [];
   let elephants = 0;
+  let incidents = 0;
   let purchases = 0;
   let left = seconds;
   while (left > 0) {
@@ -43,6 +46,7 @@ export function simulateOffline(
     for (const e of events) {
       if (e.type === 'capability') capabilities.push(e.index);
       else if (e.type === 'elephantSpawn') elephants++;
+      else if (e.type === 'incidentOver') incidents++;
       else if (e.type === 'purchase') purchases += e.count;
     }
     events.length = 0;
@@ -55,6 +59,7 @@ export function simulateOffline(
     lossBefore,
     capabilities,
     elephants,
+    incidents,
     purchases,
   };
 }

@@ -14,6 +14,29 @@ export interface ElephantFlow {
   link: number;
 }
 
+/** A fault the player has to diagnose (defs/incidents.ts). */
+export interface Incident {
+  kind: 'optic' | 'straggler' | 'hash' | 'incast' | 'pfc';
+  /** The GPU at fault, or the one whose switch has the fault. */
+  gpu: number;
+  /** Which spine / fabric module its uplink goes to. */
+  plane: number;
+  /** Fixes the numbers its checks read. */
+  seed: number;
+  /** Seconds since it started. */
+  age: number;
+  /** Seconds until on-call finds it. */
+  remaining: number;
+  /** The check running now. */
+  checking: { id: string; left: number } | null;
+  /** Seconds the crew is still tied up by a wrong fix. */
+  busy: number;
+  /** Checks done, in order. */
+  checks: string[];
+  /** Fixes tried that weren't it. */
+  wrong: string[];
+}
+
 export interface GameState {
   /** Sim seconds elapsed in this run. */
   time: number;
@@ -56,6 +79,14 @@ export interface GameState {
   /** Sim time of the next switch failure; -1 = not scheduled yet. */
   nextFailureAt: number;
   elephantSplitTimer: number;
+  /** The fault slowing training right now. */
+  incident: Incident | null;
+  /** Sim time of the next incident; -1 = not scheduled yet. */
+  nextIncidentAt: number;
+  /** Kind of the last incident: the next one is something else. */
+  lastIncident: string | null;
+  /** Seconds left of the training boost after a first-try diagnosis (research: blameless postmortems). */
+  boost: number;
 
   /** Number of capabilities unlocked this run. */
   caps: number;
@@ -80,6 +111,10 @@ export interface GameState {
     seed: number;
     /** One-time upgrade levels at the last refresh, for "Rebuild". */
     blueprint: Record<string, number>;
+    /** Permanent research (defs/research.ts): unspent points and nodes bought. */
+    research: { points: number; owned: Record<string, true> };
+    /** Incident kinds diagnosed right first time, and how often. */
+    diagnosed: Record<string, number>;
   };
 
   /** UI discovery memory: ids of revealed panels/upgrades. Survives prestige. */
@@ -90,6 +125,8 @@ export interface GameState {
 
   stats: {
     clicks: number;
+    incidentsFixed: number;
+    incidentsMissed: number;
     rebalances: number;
     elephantsKilled: number;
     elephantsExpired: number;
@@ -147,16 +184,22 @@ export function initialState(seed = 12345): GameState {
     failure: null,
     nextFailureAt: -1,
     elephantSplitTimer: 0,
+    incident: null,
+    nextIncidentAt: -1,
+    lastIncident: null,
+    boost: 0,
     caps: 0,
     hype: 0,
     toggles: { opsAgent: true, admission: true, autoRebalance: true, autoscaler: true },
     opsTimer: 0,
     autoscaleTimer: 0,
-    prestige: { generation: 1, multiplier: 1, history: [], design: null, seed: seed >>> 0, blueprint: {} },
+    prestige: { generation: 1, multiplier: 1, history: [], design: null, seed: seed >>> 0, blueprint: {}, research: { points: 0, owned: {} }, diagnosed: {} },
     revealed: {},
     lossHistory: [],
     stats: {
       clicks: 0,
+      incidentsFixed: 0,
+      incidentsMissed: 0,
       rebalances: 0,
       elephantsKilled: 0,
       elephantsExpired: 0,

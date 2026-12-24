@@ -7,11 +7,12 @@
  * initialState so fields added later get defaults. Export strings are
  * "LR1:" + base64(JSON).
  */
+import { K } from './constants';
 import { N } from './num';
 import type { GameState } from './state';
 import { initialState } from './state';
 
-export const SAVE_VERSION = 3;
+export const SAVE_VERSION = 4;
 export const SAVE_KEY = 'line-rate-save';
 const EXPORT_PREFIX = 'LR1:';
 
@@ -69,6 +70,13 @@ export const MIGRATIONS: Record<number, Migration> = {
     const { maxLinkTier: _drop, ...rest } = p;
     levels.accel = Math.max(0, gen - 2);
     return { ...st, levels, prestige: { ...rest, generation: gen, multiplier: Math.pow(3, gen - 1), history } };
+  },
+  // v3 → v4: refreshes pay research points. Generations already finished pay
+  // the one point each that refreshing at the gate gives now.
+  3: (st) => {
+    const p = st.prestige ?? {};
+    const points = K.research.perRefresh * Math.max(0, (Number(p.generation) || 1) - 1);
+    return { ...st, prestige: { ...p, research: { points, owned: {} } } };
   },
 };
 

@@ -2,6 +2,8 @@ import { K } from './constants';
 import { designFx } from './defs/designs';
 import { demandTierMult, topLevel, upperModules } from './defs/scale';
 import { CAPABILITIES } from './defs/capabilities';
+import { INCIDENT_BY_ID, incidentHit } from './defs/incidents';
+import { researched } from './defs/research';
 import { FX } from './defs/upgrades';
 import { congestionFactor, lossAt, optimalUtilization } from './formulas';
 import type { Num } from './num';
@@ -88,6 +90,8 @@ export interface Derived {
   uRun: number;
   uOpt: number;
   phi: number;
+  /** Part of the imbalance the active incident adds, all of it on one uplink. */
+  incidentImbalance: number;
   /** Fraction of offered network traffic delivered (1 when compute-bound). */
   delivered: number;
   /** Fraction of training GPU compute actually used. */
@@ -145,6 +149,11 @@ export function timeOfDay(s: GameState): { hour: number; factor: number } {
   return { hour, factor: 1 + D.swing * Math.cos((2 * Math.PI * (hour - D.peakHour)) / 24) };
 }
 
+/** The same cluster without its incident: what the meters usually read. */
+export function healthy(s: GameState): GameState {
+  return s.incident ? { ...s, incident: null } : s;
+}
+
 export function capDemandMult(caps: number): number {
   let m = 1;
   for (let i = 0; i < caps && i < CAPABILITIES.length; i++) m *= CAPABILITIES[i].demandMult;
@@ -175,16 +184,23 @@ export function derive(s: GameState): Derived {
   const gpuRate = K.gpuBaseRate * computeMult(s) * Math.pow(K.prestige.computeGain, level(s, 'accel'));
   // Algorithmic efficiency: carried across generations, it multiplies what each
   // trained token is worth. It touches neither the network nor serving.
-  const algo = s.prestige.multiplier;
+  const algo =
+    s.prestige.multiplier *
+    (researched(s, 'curation') ? K.research.curation : 1) *
+    (researched(s, 'synthetic') ? K.research.synthetic : 1) *
+    (s.boost > 0 ? K.research.postmortem.boost : 1);
   const linkSpeed = K.linkSpeeds[level(s, 'optics')];
-  const linkCap = linkSpeed * K.tokensPerGbps * FX.comm[level(s, 'comm')];
+  const linkCap = linkSpeed * K.tokensPerGbps * FX.comm[level(s, 'comm')] * (researched(s, 'errorFeedback') ? K.research.errorFeedback : 1);
 
   const fx = designFx(s);
   const stage = s.fabric.stage;
+  const incident = s.incident ? INCIDENT_BY_ID[s.incident.kind] : null;
+  const incidentImbalance = (incident?.imbalance ?? 0) * (researched(s, 'oncall') ? K.research.oncall : 1);
   let imbalance = 0;
   if (stage >= 1) {
     imbalance = K.hashImbalance[level(s, 'hashing')] * (1 + s.fabric.skew) * (fx.imbalanceMult ?? 1);
     if (s.elephant) imbalance += s.elephant.strength;
+    imbalance += incidentImbalance;
   }
   const knee = Math.min(0.97, K.congestionKnee[level(s, 'buffers')] + (fx.kneeAdd ?? 0));
   const ck = K.congestionK[level(s, 'ecn')] * (fx.ckMult ?? 1);
@@ -197,6 +213,10 @@ export function derive(s: GameState): Derived {
   const kvOnFabric = disagg || !!fx.kvPool;
   const decodePerGpu = gpuRate * servingEff * (disagg ? K.serving.disagg.gain : 1);
   const kvLoadPerServer = kvOnFabric ? decodePerGpu * K.serving.disagg.kvTraffic : 0;
+  const serveMult =
+    (researched(s, 'routing') ? K.research.routing : 1) *
+    (researched(s, 'speculative') ? K.research.speculative : 1) *
+    (researched(s, 'distilled') ? K.research.distilled : 1);
   // Gradient traffic per training GPU (in-network reduction halves it).
   const gradLoad = gpuRate * (fx.trainTrafficMult ?? 1);
 
@@ -288,9 +308,36 @@ export function derive(s: GameState): Derived {
 
   const uOpt = optimalUtilization(knee, ck);
   const admission = level(s, 'admission') > 0 && s.toggles.admission;
-  const uRun = admission ? Math.min(u, uOpt) : u;
-  const phi = congestionFactor(uRun, knee, ck);
-  const delivered = u > 0 ? (Math.min(uRun, 1) * phi) / u : 1;
+  /** Delivered fraction at offered load x, with admission control if it is on. */
+  const deliver = (x: number) => {
+    const run = admission ? Math.min(x, uOpt) : x;
+    return x > 0 ? (Math.min(run, 1) * congestionFactor(run, knee, ck)) / x : 1;
+  };
+  let uRun = admission ? Math.min(u, uOpt) : u;
+  let phi = congestionFactor(uRun, knee, ck);
+  let delivered = deliver(u);
+  // A slow GPU holds up training, not the network that serving may use.
+  let netDelivered = delivered;
+  if (incident) {
+    // Load without the incident's own imbalance: the loss is a share of what the cluster usually does.
+    const l1 = layers[0];
+    const usual = l1 ? (l1.u * (1 + imbalance - incidentImbalance)) / (1 + imbalance) : 0;
+    const u0 = Math.max(uPort, usual, ...layers.slice(1).map((l) => l.u));
+    const d0 = deliver(u0);
+    const { hit, worst } = incidentHit(s);
+    const floor = d0 * (1 - worst);
+    const collapsed = delivered < floor;
+    delivered = Math.max(floor, Math.min(delivered, d0 * (1 - hit)));
+    netDelivered = incident.id === 'straggler' ? d0 : delivered;
+    // Show the queueing loss that goes with what is delivered. It always rises by at
+    // least the incident's hit: the meter going up is the clue.
+    if (incident.queues && u > 0) {
+      const shown = (delivered * u) / Math.min(uRun, 1);
+      const usualPhi = congestionFactor(admission ? Math.min(u0, uOpt) : u0, knee, ck);
+      phi = Math.min(collapsed ? shown : Math.min(phi, shown), usualPhi * (1 - hit));
+    }
+    uRun *= incident.traffic;
+  }
 
   const demand = nTrain * gpuRate;
   const capacity = u > 0 ? demand / u : Infinity;
@@ -303,7 +350,7 @@ export function derive(s: GameState): Derived {
 
   // ---- Serving revenue ----
   // KV transfers over a congested fabric delay first tokens: serving slows with it.
-  const servePerGpu = decodePerGpu * (kvOnFabric ? delivered : 1);
+  const servePerGpu = decodePerGpu * serveMult * (kvOnFabric ? netDelivered : 1);
   const servingCap = nServe * servePerGpu;
   const day = timeOfDay(s);
   const userDemand = servingUnlocked
@@ -355,6 +402,7 @@ export function derive(s: GameState): Derived {
     uOpt,
     phi,
     delivered,
+    incidentImbalance: stage >= 1 ? incidentImbalance : 0,
     util,
     throughput,
     trainingRate,

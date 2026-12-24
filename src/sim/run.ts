@@ -1,6 +1,6 @@
 /**
  * Headless balance run:
- *   npm run sim -- [--runs N] [--seed S] [--cps C] [--snap SECONDS] [--quiet] [--spend] [--naive] [--design ID]
+ *   npm run sim -- [--runs N] [--seed S] [--cps C] [--snap SECONDS] [--quiet] [--spend] [--naive] [--design ID] [--hold POINTS[,POINTS...]] [--ignore-incidents] [--no-research]
  * Plays the game with the greedy bot and prints a pacing timeline.
  */
 import { runBot } from './bot';
@@ -31,7 +31,22 @@ const t0 = Date.now();
 const naive = process.argv.includes('--naive');
 const di = process.argv.indexOf('--design');
 const design = di >= 0 ? process.argv[di + 1] : undefined;
-const res = runBot({ seed, runs, cfg: { clicksPerSec: cps, naive, design }, snapshotEvery: snapEvery });
+const hi = process.argv.indexOf('--hold');
+const hold = hi >= 0 ? process.argv[hi + 1].split(',').map(Number) : 0;
+const res = runBot({
+  seed,
+  runs,
+  maxSeconds: 6 * 3600,
+  cfg: {
+    clicksPerSec: cps,
+    naive,
+    design,
+    holdFor: hold,
+    ...(process.argv.includes('--ignore-incidents') ? { diagnoseAfter: Infinity } : {}),
+    ...(process.argv.includes('--no-research') ? { research: [] } : {}),
+  },
+  snapshotEvery: snapEvery,
+});
 const elapsed = Date.now() - t0;
 
 let lastRun = 0;
@@ -67,7 +82,7 @@ console.log('\n--- summary ---');
 for (const r of res.runs) {
   const g = res.maxGap.find((x) => x.run === r.run);
   console.log(
-    `run ${r.run} [${r.design ?? 'reference'}]: ${fmtT(r.duration).trim()} to refresh (algo ×${Number.isFinite(r.prestigeMult) ? r.prestigeMult.toPrecision(3) : '—'}), longest gap without a purchase ${g ? g.gap.toFixed(0) : '?'}s (ending ${g ? fmtT(g.at).trim() : '?'})` +
+    `run ${r.run} [${r.design ?? 'reference'}]: ${fmtT(r.duration).trim()} to refresh (algo ×${Number.isFinite(r.prestigeMult) ? r.prestigeMult.toPrecision(3) : '—'}, ${r.points} research), longest gap without a purchase ${g ? g.gap.toFixed(0) : '?'}s (ending ${g ? fmtT(g.at).trim() : '?'})` +
       (r.end ? ` | end util ${(r.end.util * 100).toFixed(0)}%, next ${r.end.next} ×${r.end.hwGain.toFixed(2)}, ${r.end.gpus} GPUs` : ''),
   );
 }

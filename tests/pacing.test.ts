@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { accelName, gateCaps, DESIGN_BY_ID } from '../src/core';
+import { accelName, gateCaps, DESIGN_BY_ID, K } from '../src/core';
 import { runBot } from '../src/sim/bot';
 
 /**
@@ -61,11 +61,12 @@ describe('pacing (greedy bot)', () => {
 
   it('every capability arrives in order', () => {
     for (let run = 1; run <= GENS; run++) {
-      let prev = -1;
-      for (let i = 1; i <= gateCaps(run); i++) {
-        const t = at(run, new RegExp(`capability ${i}:`));
-        expect(t).toBeGreaterThan(prev);
-        prev = t;
+      const order = res.timeline.filter((e) => e.run === run).flatMap((e) => /capability (\d+):/.exec(e.what)?.[1] ?? []).map(Number);
+      expect(order.slice(0, gateCaps(run))).toEqual(Array.from({ length: gateCaps(run) }, (_, i) => i + 1));
+      // Past the head start research can give (Warm start), each one takes time of its own.
+      const head = K.research.warmCaps;
+      for (let i = head + 1; i <= gateCaps(run); i++) {
+        expect(at(run, new RegExp(`capability ${i}:`))).toBeGreaterThan(at(run, new RegExp(`capability ${i - 1}:`)));
       }
     }
   });
