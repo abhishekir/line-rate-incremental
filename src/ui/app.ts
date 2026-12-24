@@ -730,7 +730,9 @@ export class App {
         ? `Serving ${pct(s.servingShare)} of GPUs`
         : atBudget
           ? `Serving budget ${pct(s.servingMax)} · autoscaler using all of it: demand needs ${needText}`
-          : `Serving budget ${pct(s.servingMax)} · autoscaler using ${pct(s.servingShare)}: all demand met, the rest train`,
+          : s.incident && d.servingUnmet > 0.005
+            ? `Serving budget ${pct(s.servingMax)} · autoscaler holding at ${pct(s.servingShare)} until the incident is over`
+            : `Serving budget ${pct(s.servingMax)} · autoscaler using ${pct(s.servingShare)}: all demand met, the rest train`,
     );
     // Time of day: clock, phase and where we are on the demand curve.
     const hr = d.hour;
