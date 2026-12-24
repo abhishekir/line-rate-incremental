@@ -239,6 +239,30 @@ describe('when incidents happen', () => {
     expect(s.elephant).toBeNull();
   });
 
+  it('the autoscaler ignores it: moving GPUs to serving would only deepen the loss', () => {
+    const play = (kind?: IncidentKind) => {
+      const s = quiet(kind);
+      s.caps = 3;
+      s.fabric.modules = 12;
+      s.fabric.ports = K.ports[1].max;
+      s.levels.gpu = 96;
+      // KV cache over the fabric: a pause storm slows serving too.
+      Object.assign(s.levels, { autoscaler: 1, batching: 1, kvcache: 2, disagg: 1 });
+      s.servingMax = 0.6;
+      s.servingShare = 0.05;
+      step(s, 60);
+      return s;
+    };
+    const calm = play();
+    const storm = play('pfc');
+    expect(storm.incident).not.toBeNull();
+    expect(calm.servingShare).toBeGreaterThan(0.05);
+    expect(calm.servingShare).toBeLessThan(0.6);
+    // At most the calm run's share: a model that trained less has fewer users.
+    expect(storm.servingShare).toBeLessThanOrEqual(calm.servingShare);
+    expect(training(storm) / training(calm)).toBeGreaterThan(1 - K.incident.worstHit);
+  });
+
   it('a new fabric stage clears it', () => {
     const s = quiet('optic');
     s.money = N.of(1e12);

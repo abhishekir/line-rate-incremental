@@ -193,14 +193,15 @@ function updateElephant(s: GameState, dt: number, events?: EventSink): void {
 /**
  * Set the serving share to meet demand with a little headroom, within the
  * serving budget. Disaggregated serving slows when the fabric is congested,
- * so iterate a few times.
+ * so iterate a few times. It looks past an incident: chasing slowed serving would
+ * take GPUs from training, which is already losing the most.
  */
 export function autoscale(s: GameState): void {
   const cap = Math.min(1, Math.max(0, s.servingMax));
   let x = s.servingShare;
   for (let i = 0; i < 4; i++) {
     s.servingShare = x;
-    const d = derive(s);
+    const d = derive(healthy(s));
     x = Math.min(cap, Math.max(0, d.shareNeeded * K.serving.autoscaleHeadroom));
   }
   // Four significant digits, not 0.1% steps: a huge cluster can need 0.01% of its GPUs.

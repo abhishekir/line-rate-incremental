@@ -507,8 +507,8 @@ its usual value during an incident), and one check settles it:
   hash polarization shows in imbalance and congestion loss only.
 * One mystery at a time: incidents, elephant flows and dark switches wait for
   each other, and a new fabric stage clears an incident. A packet-spraying ASIC
-  never polarizes. The shop, the ops agent and "Fit training to fabric" look at
-  the cluster without its incident.
+  never polarizes. The shop, the autoscaler, the ops agent, the refresh card and
+  "Fit training to fabric" look at the cluster without its incident.
 * From generation 2 the note under the fabric names the bottleneck but not the
   fix. "What would fix it?" shows it for 20 s.
 

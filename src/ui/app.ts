@@ -720,9 +720,10 @@ export class App {
     reveal(E.sliderMark, auto);
     if (auto) E.sliderMark.style.left = `${(s.servingShare * 100).toFixed(1)}%`;
     // The autoscaler serves only what demand needs, never more than the budget: say which limit it is at.
-    const need = d.shareNeeded * K.serving.autoscaleHeadroom;
+    const { shareNeeded } = this.usual;
+    const need = shareNeeded * K.serving.autoscaleHeadroom;
     const atBudget = need >= s.servingMax - 0.005;
-    const needText = d.shareNeeded >= 1 ? 'more than every GPU' : `${pct(need)} of GPUs`;
+    const needText = shareNeeded >= 1 ? 'more than every GPU' : `${pct(need)} of GPUs`;
     setText(
       E.sliderLabel,
       !auto
